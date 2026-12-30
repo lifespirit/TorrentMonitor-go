@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"torrentmonitor-go/internal/flaresolverr"
+	"torrentmonitor-go/internal/browserbroker"
 	"torrentmonitor-go/internal/notify"
 	"torrentmonitor-go/internal/sitetpl"
 	"torrentmonitor-go/internal/torrentclient"
@@ -54,7 +54,7 @@ type Service struct {
 	repo     Repository
 	logger   *slog.Logger
 	runner   *sitetpl.Runner
-	solver   *flaresolverr.Client
+	browser  *browserbroker.Manager
 	addMu    sync.Mutex
 	clientMu sync.Mutex
 	checks   trackerqueue.Queue
@@ -71,11 +71,11 @@ func NewServiceWithRunner(repo Repository, logger *slog.Logger, runner *sitetpl.
 	return &Service{repo: repo, logger: serviceLogger(logger), runner: runner}
 }
 
-func NewServiceWithSolver(repo Repository, logger *slog.Logger, runner *sitetpl.Runner, solver *flaresolverr.Client) *Service {
+func NewServiceWithBrowser(repo Repository, logger *slog.Logger, runner *sitetpl.Runner, browser *browserbroker.Manager) *Service {
 	if runner == nil {
 		runner = sitetpl.NewRunner()
 	}
-	return &Service{repo: repo, logger: serviceLogger(logger), runner: runner, solver: solver}
+	return &Service{repo: repo, logger: serviceLogger(logger), runner: runner, browser: browser}
 }
 
 func serviceLogger(logger *slog.Logger) *slog.Logger {
@@ -265,6 +265,11 @@ func (s *Service) templateCredentialDefaults() []Credential {
 			typeValue = TrackerTypeRSS
 		}
 		mode := NormalizeAccessMode(info.DefaultAccessMode)
+		// External template packs can still advertise the retired backend.
+		// This is a default for NEW credentials, never a migration of stored values.
+		if mode == "flaresolverr" {
+			mode = AccessModeChromium
+		}
 		out = append(out, Credential{
 			Tracker:             tracker,
 			Type:                typeValue,
@@ -277,6 +282,9 @@ func (s *Service) templateCredentialDefaults() []Credential {
 }
 
 func (s *Service) UpdateCredential(ctx context.Context, id int64, patch UpdateCredentialRequest) (Credential, error) {
+	if patch.AccessMode != nil && (strings.TrimSpace(*patch.AccessMode) == "" || !supportedAccessMode(NormalizeAccessMode(*patch.AccessMode))) {
+		return Credential{}, errUnsupportedAccessMode
+	}
 	if patch.RequestDelaySeconds != nil && (*patch.RequestDelaySeconds < 1 || *patch.RequestDelaySeconds > 3600) {
 		return Credential{}, errors.New("request delay must be between 1 and 3600 seconds")
 	}
@@ -333,6 +341,27 @@ func (s *Service) checkCredentialLogin(ctx context.Context, id int64, req Creden
 	if mode == "" {
 		mode = AccessModeNative
 	}
+	if !supportedAccessMode(mode) {
+		return CredentialLoginCheckResult{}, errUnsupportedAccessMode
+	}
+	if mode == AccessModeChromium && s.browser == nil {
+		return CredentialLoginCheckResult{}, errors.New("Chromium backend is not configured")
+	}
+	if mode == AccessModeChromium && req.OpenBrowser {
+		target, e := s.runner.BrowserLoginTarget(cred.Tracker)
+		if e != nil {
+			return CredentialLoginCheckResult{}, e
+		}
+		kind, address, e := browserProxy(settings, cred)
+		if e != nil {
+			return CredentialLoginCheckResult{}, e
+		}
+		info, e := s.browser.ManualOpen(s.runner.TrackerScope(ctx, cred.Tracker, trackerRequestDelay(cred)), cred.Tracker, target.LoginURL, kind, address)
+		if e != nil {
+			return CredentialLoginCheckResult{}, e
+		}
+		return CredentialLoginCheckResult{Tracker: cred.Tracker, Mode: mode, Message: "Браузер открыт, опрос трекера приостановлен.", LoginURL: target.LoginURL, BrowserSessionID: info.ID, ViewerURL: info.ViewerURL}, nil
+	}
 	loginReq := sitetpl.LoginCheckRequest{
 		Tracker: cred.Tracker,
 		Credential: sitetpl.Credential{
@@ -347,10 +376,15 @@ func (s *Service) checkCredentialLogin(ctx context.Context, id int64, req Creden
 			RequestDelay: trackerRequestDelay(cred),
 		},
 		OpenBrowser: false,
-		Browser:     s.solver,
+		Browser:     s.browser,
 	}
 	result, err := s.runner.CheckLogin(ctx, loginReq)
 	if err != nil {
+		var needs *browserbroker.NeedsInteractionError
+		if errors.As(err, &needs) {
+			s.recordWarning(ctx, Warning{Where: cred.Tracker, Tracker: cred.Tracker, Reason: needs.Message, ActionKind: "browser", ActionLabel: "Открыть браузер", ActionURL: needs.ViewerURL})
+			return CredentialLoginCheckResult{Tracker: cred.Tracker, Mode: mode, Message: needs.Message, BrowserSessionID: needs.SessionID, ViewerURL: needs.ViewerURL}, nil
+		}
 		s.recordWarning(ctx, Warning{
 			Where:   cred.Tracker,
 			Tracker: cred.Tracker,
@@ -391,9 +425,6 @@ func (s *Service) UpdateSettings(ctx context.Context, patch UpdateSettingsReques
 	settings, err := s.repo.UpdateSettings(ctx, patch)
 	if err != nil {
 		return Settings{}, err
-	}
-	if s.solver != nil {
-		s.solver.UpdateConfig(FlareSolverrConfigFromSettings(settings))
 	}
 	if strings.TrimSpace(oldSettings.TemplateDirectory) != strings.TrimSpace(settings.TemplateDirectory) {
 		if _, loadErr := s.ReloadTemplatesFromSettings(ctx); loadErr != nil {
@@ -655,8 +686,9 @@ func (s *Service) RunMonitorOnce(ctx context.Context) error {
 					return
 				}
 				_, err := s.CheckTorrent(ctx, item.ID)
-				if flaresolverr.IsChallengeError(err) {
-					s.logger.Warn("skipping remaining tracker items after repeated FlareSolverr challenge failure", "tracker", tracker)
+				var needs *browserbroker.NeedsInteractionError
+				if errors.As(err, &needs) || errors.Is(err, errUnsupportedAccessMode) {
+					s.logger.Warn("skipping tracker until manually resumed or access mode selected", "tracker", tracker)
 					return
 				}
 				var status *trackerio.StatusError
@@ -729,8 +761,15 @@ func (s *Service) checkTorrent(ctx context.Context, id int64) (TorrentCheckResul
 	tracker := s.trackerKey(item.Tracker)
 	cred := findCredential(credentials, tracker)
 	var browser sitetpl.BrowserPageFetcher
-	if NormalizeAccessMode(string(cred.AccessMode)) == AccessModeFlareSolverr {
-		browser = s.solver
+	mode := NormalizeAccessMode(string(cred.AccessMode))
+	if !supportedAccessMode(mode) {
+		return TorrentCheckResult{}, errUnsupportedAccessMode
+	}
+	if mode == AccessModeChromium {
+		if s.browser == nil {
+			return TorrentCheckResult{}, errors.New("Chromium backend is not configured")
+		}
+		browser = s.browser
 	}
 	result, err := s.runner.Check(ctx, sitetpl.CheckRequest{
 		Item: sitetpl.Item{
@@ -1174,6 +1213,12 @@ func (s *Service) handleTorrentCheckError(ctx context.Context, item TorrentItem,
 		TorrentID: &id,
 		Reason:    "Ошибка проверки темы: " + err.Error(),
 	}
+	var needs *browserbroker.NeedsInteractionError
+	if errors.As(err, &needs) {
+		warning.ActionKind = "browser"
+		warning.ActionLabel = "Открыть браузер"
+		warning.ActionURL = needs.ViewerURL
+	}
 	s.recordWarning(ctx, warning)
 	hasError := true
 	if _, saveErr := s.repo.UpdateTorrent(ctx, item.ID, UpdateTorrentRequest{HasError: &hasError}); saveErr != nil {
@@ -1282,4 +1327,23 @@ func qualityFor(tracker string, hd int) *string {
 		q = "1080"
 	}
 	return &q
+}
+
+var errUnsupportedAccessMode = errors.New("Режим доступа трекера больше не поддерживается. Выберите Native или Chromium вручную.")
+
+func supportedAccessMode(mode AccessMode) bool {
+	return mode == AccessModeNative || mode == AccessModeChromium
+}
+func browserProxy(s Settings, c Credential) (string, string, error) {
+	if !s.Proxy && !c.UseProxy {
+		return "", "", nil
+	}
+	if strings.TrimSpace(s.ProxyAddress) == "" {
+		return "", "", errors.New("proxy is enabled but proxy address is empty")
+	}
+	kind := s.ProxyType
+	if strings.TrimSpace(kind) == "" {
+		kind = "http"
+	}
+	return kind, s.ProxyAddress, nil
 }

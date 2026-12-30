@@ -79,7 +79,7 @@ func TestSQLiteStoreListsCredentialAccessMode(t *testing.T) {
 	if rutID == 0 {
 		t.Fatalf("default rutracker credential not found")
 	}
-	mode := "flaresolverr"
+	mode := "chromium"
 	if _, err := s.UpdateCredential(ctx, rutID, core.UpdateCredentialRequest{AccessMode: &mode}); err != nil {
 		t.Fatalf("UpdateCredential: %v", err)
 	}
@@ -89,8 +89,8 @@ func TestSQLiteStoreListsCredentialAccessMode(t *testing.T) {
 	}
 	for _, c := range creds {
 		if c.ID == rutID {
-			if c.AccessMode != core.AccessModeFlareSolverr {
-				t.Fatalf("AccessMode = %q, want flaresolverr; credential = %+v", c.AccessMode, c)
+			if c.AccessMode != core.AccessModeChromium {
+				t.Fatalf("AccessMode = %q, want chromium; credential = %+v", c.AccessMode, c)
 			}
 			if c.Type != core.TrackerTypeForum {
 				t.Fatalf("Type = %q, want forum; credential = %+v", c.Type, c)
@@ -171,4 +171,53 @@ func TestSQLiteMigratesTrackerRequestDelay(t *testing.T) {
 			t.Fatalf("migrated default delay: %d", cred.RequestDelaySeconds)
 		}
 	}
+}
+
+func TestSQLiteRetiredAccessModeIsNotMigrated(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/tm.sqlite3"
+	s, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := s.ListCredentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	for _, c := range credentials {
+		if c.Tracker == "rutracker.org" {
+			id = c.ID
+			break
+		}
+	}
+	if id == 0 {
+		t.Fatal("missing tracker")
+	}
+	legacy := "flaresolverr"
+	if _, err = s.UpdateCredential(ctx, id, core.UpdateCredentialRequest{AccessMode: &legacy}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.EnsureCredentials(ctx, []core.Credential{{Tracker: "rutracker.org", AccessMode: core.AccessModeChromium}}); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err = s.ListCredentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range credentials {
+		if c.ID == id {
+			if string(c.AccessMode) != legacy {
+				t.Fatalf("legacy mode changed: %q", c.AccessMode)
+			}
+			return
+		}
+	}
+	t.Fatal("missing legacy credential")
 }

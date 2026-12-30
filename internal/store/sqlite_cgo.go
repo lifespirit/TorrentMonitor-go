@@ -767,37 +767,37 @@ func (s *SQLiteStore) saveSettingsLocked(settings core.Settings) error {
 
 func kvFromSettings(settings core.Settings) map[string]string {
 	return map[string]string{
-		"auth":                             boolString(settings.Auth),
-		"admin_password_hash":              settings.AuthPasswordHash,
-		"send":                             boolString(settings.Send),
-		"send_warning":                     boolString(settings.SendWarning),
-		"send_update":                      boolString(settings.SendUpdate),
-		"telegram_enabled":                 boolString(settings.TelegramEnabled),
-		"telegram_bot_token":               settings.TelegramBotToken,
-		"telegram_chat_id":                 settings.TelegramChatID,
-		"telegram_thread_id":               settings.TelegramThreadID,
-		"telegram_silent":                  boolString(settings.TelegramSilent),
-		"telegram_use_proxy":               boolString(settings.TelegramUseProxy),
-		"proxy":                            boolString(settings.Proxy),
-		"proxy_address":                    settings.ProxyAddress,
-		"proxy_type":                       settings.ProxyType,
-		"use_torrent":                      boolString(settings.UseTorrent),
-		"torrent_client":                   settings.TorrentClient,
-		"torrent_address":                  settings.TorrentAddress,
-		"torrent_login":                    settings.TorrentLogin,
-		"torrent_password":                 settings.TorrentPassword,
-		"torrent_session_cookie":           settings.TorrentSessionCookie,
-		"torrent_session_cookie_expires":   timePtrSetting(settings.TorrentSessionCookieExpires),
-		"path_to_download":                 settings.PathToDownload,
-		"delete_old_files":                 boolString(settings.DeleteOldFiles),
-		"delete_distribution":              boolString(settings.DeleteDistribution),
-		"server_address":                   settings.ServerAddress,
-		"debug":                            boolString(settings.Debug),
-		"auto_update":                      boolString(settings.AutoUpdate),
-		"http_timeout_seconds":             strconv.Itoa(settings.HTTPTimeoutSeconds),
-		"monitor_interval_minutes":         strconv.Itoa(settings.MonitorIntervalMinutes),
-		"post_update_script":               settings.PostUpdateScript,
-		"flaresolverr_url":                 settings.FlareSolverrURL,
+		"auth":                           boolString(settings.Auth),
+		"admin_password_hash":            settings.AuthPasswordHash,
+		"send":                           boolString(settings.Send),
+		"send_warning":                   boolString(settings.SendWarning),
+		"send_update":                    boolString(settings.SendUpdate),
+		"telegram_enabled":               boolString(settings.TelegramEnabled),
+		"telegram_bot_token":             settings.TelegramBotToken,
+		"telegram_chat_id":               settings.TelegramChatID,
+		"telegram_thread_id":             settings.TelegramThreadID,
+		"telegram_silent":                boolString(settings.TelegramSilent),
+		"telegram_use_proxy":             boolString(settings.TelegramUseProxy),
+		"proxy":                          boolString(settings.Proxy),
+		"proxy_address":                  settings.ProxyAddress,
+		"proxy_type":                     settings.ProxyType,
+		"use_torrent":                    boolString(settings.UseTorrent),
+		"torrent_client":                 settings.TorrentClient,
+		"torrent_address":                settings.TorrentAddress,
+		"torrent_login":                  settings.TorrentLogin,
+		"torrent_password":               settings.TorrentPassword,
+		"torrent_session_cookie":         settings.TorrentSessionCookie,
+		"torrent_session_cookie_expires": timePtrSetting(settings.TorrentSessionCookieExpires),
+		"path_to_download":               settings.PathToDownload,
+		"delete_old_files":               boolString(settings.DeleteOldFiles),
+		"delete_distribution":            boolString(settings.DeleteDistribution),
+		"server_address":                 settings.ServerAddress,
+		"debug":                          boolString(settings.Debug),
+		"auto_update":                    boolString(settings.AutoUpdate),
+		"http_timeout_seconds":           strconv.Itoa(settings.HTTPTimeoutSeconds),
+		"monitor_interval_minutes":       strconv.Itoa(settings.MonitorIntervalMinutes),
+		"post_update_script":             settings.PostUpdateScript,
+
 		"template_source_url":              settings.TemplateSourceURL,
 		"template_update_interval_minutes": strconv.Itoa(settings.TemplateUpdateIntervalMinutes),
 		"template_directory":               settings.TemplateDirectory,
@@ -902,9 +902,6 @@ func settingsFromKV(values map[string]string) core.Settings {
 	}
 	if v, ok := values["post_update_script"]; ok {
 		settings.PostUpdateScript = v
-	}
-	if v, ok := values["flaresolverr_url"]; ok {
-		settings.FlareSolverrURL = v
 	}
 	if v, ok := values["template_source_url"]; ok {
 		settings.TemplateSourceURL = v

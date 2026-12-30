@@ -27,14 +27,12 @@ type siteAccess interface {
 
 func (r *Runner) newSiteAccess(tmpl Template, client *http.Client, cred Credential, browser BrowserPageFetcher, settings Settings) (siteAccess, error) {
 	switch normalizeAccessMode(cred.AccessMode) {
-	case "flaresolverr":
+	case "chromium":
 		if browser == nil {
-			return nil, errors.New("flaresolverr access mode requires FlareSolverr")
+			return nil, errors.New("chromium access mode requires Chromium")
 		}
-		return &flareSolverrSiteAccess{tmpl: tmpl, browser: browser, cred: cred}, nil
+		return &chromiumSiteAccess{tmpl: tmpl, browser: browser, cred: cred}, nil
 	case "native":
-		fallthrough
-	default:
 		session, err := r.nativeSessionFor(tmpl, cred, settings)
 		if err != nil {
 			return nil, err
@@ -42,15 +40,19 @@ func (r *Runner) newSiteAccess(tmpl Template, client *http.Client, cred Credenti
 		withSession := *client
 		withSession.Jar = session.jar
 		return &nativeSiteAccess{runner: r, tmpl: tmpl, client: &withSession, cred: cred, session: session}, nil
+	default:
+		return nil, errors.New("unsupported tracker access mode; choose Native or Chromium")
 	}
 }
 
 func normalizeAccessMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "flaresolverr", "chromium", "browser":
-		return "flaresolverr"
-	default:
+	case "chromium", "browser":
+		return "chromium"
+	case "", "native":
 		return "native"
+	default:
+		return strings.ToLower(strings.TrimSpace(mode))
 	}
 }
 
@@ -213,27 +215,27 @@ func (a *nativeSiteAccess) SessionCookie() string {
 	return cookieHeaderForTemplate(a.client, a.tmpl)
 }
 
-type flareSolverrSiteAccess struct {
+type chromiumSiteAccess struct {
 	tmpl    Template
 	browser BrowserPageFetcher
 	cred    Credential
 }
 
-func (a *flareSolverrSiteAccess) Prepare(ctx context.Context, vars map[string]string, settings Settings) error {
+func (a *chromiumSiteAccess) Prepare(ctx context.Context, vars map[string]string, settings Settings) error {
 	if a.browser == nil {
-		return errors.New("flaresolverr access mode requires FlareSolverr")
+		return errors.New("chromium access mode requires Chromium")
 	}
 	if a.tmpl.Auth.Check != nil {
 		authorized, err := a.authCheck(ctx, vars, settings)
 		if err != nil {
-			return fmt.Errorf("flaresolverr auth check: %w", err)
+			return fmt.Errorf("chromium auth check: %w", err)
 		}
 		if authorized {
 			return nil
 		}
 	}
 	if a.tmpl.Auth.Login == nil {
-		return errors.New("FlareSolverr session is not authorized on tracker")
+		return errors.New("Chromium session is not authorized on tracker")
 	}
 	if err := a.login(ctx, vars, settings); err != nil {
 		return err
@@ -241,16 +243,16 @@ func (a *flareSolverrSiteAccess) Prepare(ctx context.Context, vars map[string]st
 	if a.tmpl.Auth.Check != nil {
 		authorized, err := a.authCheck(ctx, vars, settings)
 		if err != nil {
-			return fmt.Errorf("flaresolverr login check: %w", err)
+			return fmt.Errorf("chromium login check: %w", err)
 		}
 		if !authorized {
-			return errors.New("FlareSolverr session is not authorized on tracker")
+			return errors.New("Chromium session is not authorized on tracker")
 		}
 	}
 	return nil
 }
 
-func (a *flareSolverrSiteAccess) authCheck(ctx context.Context, vars map[string]string, settings Settings) (bool, error) {
+func (a *chromiumSiteAccess) authCheck(ctx context.Context, vars map[string]string, settings Settings) (bool, error) {
 	if a.tmpl.Auth.Check == nil {
 		return false, nil
 	}
@@ -264,20 +266,20 @@ func (a *flareSolverrSiteAccess) authCheck(ctx context.Context, vars map[string]
 	return matchSuccess(string(data), success), nil
 }
 
-func (a *flareSolverrSiteAccess) login(ctx context.Context, vars map[string]string, settings Settings) error {
+func (a *chromiumSiteAccess) login(ctx context.Context, vars map[string]string, settings Settings) error {
 	if a.tmpl.Auth.Login == nil {
-		return errors.New("site template has no FlareSolverr login flow")
+		return errors.New("site template has no Chromium login flow")
 	}
 	if strings.TrimSpace(a.cred.Login) == "" || strings.TrimSpace(a.cred.Password) == "" {
-		return errors.New("login and password are required for FlareSolverr mode")
+		return errors.New("login and password are required for Chromium mode")
 	}
 	if _, err := a.request(ctx, *a.tmpl.Auth.Login, vars, settings); err != nil {
-		return fmt.Errorf("flaresolverr login: %w", err)
+		return fmt.Errorf("chromium login: %w", err)
 	}
 	return nil
 }
 
-func (a *flareSolverrSiteAccess) preparePost(ctx context.Context, spec HTTPRequest, rawURL string, vars map[string]string, settings Settings) (HTTPRequest, bool, error) {
+func (a *chromiumSiteAccess) preparePost(ctx context.Context, spec HTTPRequest, rawURL string, vars map[string]string, settings Settings) (HTTPRequest, bool, error) {
 	cfg := spec.Captcha
 	if cfg == nil {
 		return spec, false, nil
@@ -330,7 +332,7 @@ func (a *flareSolverrSiteAccess) preparePost(ctx context.Context, spec HTTPReque
 	return spec, true, nil
 }
 
-func (a *flareSolverrSiteAccess) FetchPage(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
+func (a *chromiumSiteAccess) FetchPage(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
 	originalSuccess := spec.Success
 	spec.Success = MatchRules{}
 	data, err := a.request(ctx, spec, vars, settings)
@@ -347,7 +349,7 @@ func (a *flareSolverrSiteAccess) FetchPage(ctx context.Context, spec HTTPRequest
 			return nil, err
 		}
 		if matchSuccess(string(data), loggedOut) {
-			return nil, errors.New("tracker is still logged out after FlareSolverr login")
+			return nil, errors.New("tracker is still logged out after Chromium login")
 		}
 	}
 	if !matchSuccess(string(data), renderMatchRules(originalSuccess, vars)) {
@@ -359,9 +361,9 @@ func (a *flareSolverrSiteAccess) FetchPage(ctx context.Context, spec HTTPRequest
 	return data, nil
 }
 
-func (a *flareSolverrSiteAccess) request(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
+func (a *chromiumSiteAccess) request(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
 	if a.browser == nil {
-		return nil, errors.New("flaresolverr access mode requires FlareSolverr")
+		return nil, errors.New("chromium access mode requires Chromium")
 	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
 	if method == "" {
@@ -369,7 +371,7 @@ func (a *flareSolverrSiteAccess) request(ctx context.Context, spec HTTPRequest, 
 	}
 	rawURL := render(spec.URL, vars)
 	if strings.TrimSpace(rawURL) == "" {
-		return nil, errors.New("FlareSolverr request URL is empty")
+		return nil, errors.New("Chromium request URL is empty")
 	}
 	proxyType, proxyAddress := a.proxy(settings)
 	if requester, ok := a.browser.(BrowserRequester); ok {
@@ -378,13 +380,13 @@ func (a *flareSolverrSiteAccess) request(ctx context.Context, spec HTTPRequest, 
 			var err error
 			spec, preflightDone, err = a.preparePost(ctx, spec, rawURL, vars, settings)
 			if err != nil {
-				return nil, fmt.Errorf("prepare FlareSolverr POST: %w", err)
+				return nil, fmt.Errorf("prepare Chromium POST: %w", err)
 			}
 		}
 		cookies := a.requestCookies(spec, vars)
 		if method == http.MethodPost && !preflightDone {
 			if _, err := requester.Request(ctx, a.tmpl.Site, http.MethodGet, rawURL, "", cookies, settings.Timeout, proxyType, proxyAddress); err != nil {
-				return nil, fmt.Errorf("FlareSolverr POST preflight GET %s: %w", rawURL, err)
+				return nil, fmt.Errorf("Chromium POST preflight GET %s: %w", rawURL, err)
 			}
 		}
 		postData := ""
@@ -402,10 +404,10 @@ func (a *flareSolverrSiteAccess) request(ctx context.Context, spec HTTPRequest, 
 		return data, nil
 	}
 	if method != http.MethodGet || len(spec.Form) > 0 {
-		return nil, errors.New("configured browser backend does not support FlareSolverr form requests")
+		return nil, errors.New("configured browser backend does not support Chromium form requests")
 	}
 	if !requestCanUseBrowser(spec, rawURL) {
-		return nil, fmt.Errorf("FlareSolverr page fetch supports browser-loadable GET URLs only: method=%q url=%q", spec.Method, rawURL)
+		return nil, fmt.Errorf("Chromium page fetch supports browser-loadable GET URLs only: method=%q url=%q", spec.Method, rawURL)
 	}
 	if waiter, ok := a.browser.(BrowserPageWaiter); ok {
 		success := renderMatchRules(spec.Success, vars)
@@ -414,13 +416,8 @@ func (a *flareSolverrSiteAccess) request(ctx context.Context, spec HTTPRequest, 
 	return a.browser.FetchPage(ctx, a.tmpl.Site, rawURL)
 }
 
-func (a *flareSolverrSiteAccess) requestCookies(spec HTTPRequest, vars map[string]string) map[string]string {
+func (a *chromiumSiteAccess) requestCookies(spec HTTPRequest, vars map[string]string) map[string]string {
 	cookies := make(map[string]string, len(spec.Cookies)+4)
-	for _, cookie := range parseCookieHeader(a.cred.Cookie) {
-		if cookie != nil && strings.TrimSpace(cookie.Name) != "" {
-			cookies[cookie.Name] = cookie.Value
-		}
-	}
 	for k, v := range spec.Cookies {
 		if strings.TrimSpace(k) != "" {
 			cookies[k] = render(v, vars)
@@ -429,30 +426,34 @@ func (a *flareSolverrSiteAccess) requestCookies(spec HTTPRequest, vars map[strin
 	return cookies
 }
 
-func (a *flareSolverrSiteAccess) DownloadTorrent(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
+func (a *chromiumSiteAccess) DownloadTorrent(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
 	if a.browser == nil {
-		return nil, errors.New("flaresolverr access mode requires FlareSolverr")
+		return nil, errors.New("chromium access mode requires Chromium")
 	}
 	downloader, ok := a.browser.(BrowserDownloader)
 	if !ok {
-		return nil, errors.New("flaresolverr access mode requires download support")
+		return nil, errors.New("chromium access mode requires download support")
 	}
 	rawURL := render(spec.URL, vars)
 	if strings.TrimSpace(rawURL) == "" {
-		return nil, errors.New("flaresolverr download URL is empty")
+		return nil, errors.New("chromium download URL is empty")
 	}
 	proxyType, proxyAddress := a.proxy(settings)
 	return downloader.Download(ctx, a.tmpl.Site, spec.Method, rawURL, renderedHeaders(spec.Headers, vars), renderedCookieHeader(spec.Cookies, vars), settings.Timeout, proxyType, proxyAddress)
 }
 
-func (a *flareSolverrSiteAccess) proxy(settings Settings) (string, string) {
+func (a *chromiumSiteAccess) proxy(settings Settings) (string, string) {
 	if settings.ProxyEnabled || a.cred.UseProxy {
-		return settings.ProxyType, settings.ProxyAddress
+		kind := strings.TrimSpace(settings.ProxyType)
+		if kind == "" {
+			kind = "http"
+		}
+		return kind, settings.ProxyAddress
 	}
 	return "", ""
 }
 
-func (a *flareSolverrSiteAccess) SessionCookie() string { return "" }
+func (a *chromiumSiteAccess) SessionCookie() string { return "" }
 
 func cloneClientWithTimeout(client *http.Client, settings Settings) *http.Client {
 	if settings.Timeout <= 0 || client.Timeout == settings.Timeout {

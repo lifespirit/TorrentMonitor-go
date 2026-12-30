@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Браузер — TorrentMonitor</title><script src="/assets/theme.js"></script>
+<link rel="stylesheet" href="/assets/style.css">
+<style>
+.viewer{max-width:1320px;margin:auto;padding:16px;display:grid;gap:12px}.viewer-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.viewer-controls label{display:grid;gap:4px;flex:1;min-width:180px}.viewer-screen{width:100%;display:block;cursor:pointer;outline:none;border-radius:4px;background:#1a1c20;min-height:180px;object-fit:contain;touch-action:none}.viewer-screen:focus{outline:2px solid #6098ff}.viewer-status{overflow-wrap:anywhere;min-height:1.5em}
+</style></head><body>
+<main class="viewer">
+  <div class="viewer-controls"><a class="btn" href="/">TorrentMonitor</a><h2 style="margin:0">Браузер</h2></div>
+  <div class="card viewer-controls">
+    <label>Профиль<select id="profile"></select></label>
+    <label>Трекер / вкладка<select id="tracker"></select></label>
+    <button class="btn" id="pause">Ручной режим</button>
+    <button class="btn btn--primary" id="done">Завершить ручной режим</button>
+  </div>
+  <div class="card viewer-controls"><label>Адрес<input id="address" type="url"></label><button class="btn" id="navigate">Перейти</button></div>
+  <div class="viewer-status c-muted" id="status" role="status"></div>
+  <img id="screen" class="viewer-screen" tabindex="0" alt="Изображение вкладки Chromium">
+  <p class="c-muted">Щёлкните по изображению для ввода с клавиатуры. Пока действует ручной режим, автоматический опрос этой вкладки приостановлен. Остальные трекеры работают.</p>
+</main><script src="/assets/browser.js"></script></body></html>

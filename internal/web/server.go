@@ -11,12 +11,13 @@ import (
 	"sync"
 	"time"
 
+	"torrentmonitor-go/internal/browserbroker"
 	"torrentmonitor-go/internal/core"
 	"torrentmonitor-go/internal/scheduler"
 	"torrentmonitor-go/ui"
 )
 
-type Config struct{}
+type Config struct{ Browser *browserbroker.Manager }
 
 type Core interface {
 	Bootstrap(ctx context.Context, authenticated bool) (core.Bootstrap, error)
@@ -70,6 +71,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.apiAuthLogout)
 
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.apiBootstrap)
+	s.mux.HandleFunc("GET /browser/session/{id}", s.browserPage)
+	s.mux.HandleFunc("GET /api/v1/browser/sessions", s.browserList)
+	s.mux.HandleFunc("GET /api/v1/browser/sessions/{id}", s.browserAction)
+	s.mux.HandleFunc("GET /api/v1/browser/sessions/{id}/{action}", s.browserAction)
+	s.mux.HandleFunc("POST /api/v1/browser/sessions/{id}/{action}", s.browserAction)
 	s.mux.HandleFunc("GET /api/v1/torrents", s.apiListTorrents)
 	s.mux.HandleFunc("POST /api/v1/torrents", s.apiCreateTorrent)
 	s.mux.HandleFunc("GET /api/v1/torrents/", s.apiTorrentByID)
@@ -239,6 +245,9 @@ func (s *Server) apiCredentialByID(w http.ResponseWriter, r *http.Request) {
 		var req core.CredentialLoginCheckRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.OpenBrowser && !s.allowBrowser(w, r) {
 			return
 		}
 		result, err := s.core.CheckCredentialLogin(r.Context(), id, req)

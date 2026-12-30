@@ -92,7 +92,7 @@ func WithScope(ctx context.Context, limiter *Limiter, key string, delay time.Dur
 	return context.WithValue(ctx, scopeKey{}, Scope{Limiter: limiter, Key: key, Delay: delay})
 }
 
-// ScopeFrom shares the runner's limiter between Native and FlareSolverr.
+// ScopeFrom shares the runner's limiter between Native and Chromium.
 // Standalone clients use their own fallback limiter.
 func ScopeFrom(ctx context.Context, fallback *Limiter, key string, delay time.Duration) Scope {
 	if scope, ok := ctx.Value(scopeKey{}).(Scope); ok {

@@ -144,6 +144,7 @@ async function showPage(page) {
     if (page === "torrents") await loadTorrents()
     else if (page === "warnings") await loadWarnings()
     else if (page === "credentials") await loadCredentials()
+    else if (page === "browser") await loadBrowser()
     else if (page === "templates") await loadTemplates()
     else if (page === "settings") await loadSettings()
     else if (page === "scheduler") await loadScheduler()
@@ -319,8 +320,9 @@ async function loadCredentials() {
   state.credentials = data.items || []
   pageContent().innerHTML = state.credentials.map(renderCredential).join("") || `<div class="card c-muted">Учётные данные не заведены</div>`
   pageContent().querySelectorAll("[data-save-credential]").forEach((btn) => {
-    btn.addEventListener("click", async () => saveCredential(btn.dataset.saveCredential))
+    btn.addEventListener("click", async () => {try{await saveCredential(btn.dataset.saveCredential)}catch(err){showToast(err.message,"error")}})
   })
+  pageContent().querySelectorAll("[data-open-browser]").forEach(btn=>btn.addEventListener("click",()=>openCredentialBrowser(btn.dataset.openBrowser)))
   pageContent().querySelectorAll("[data-check-credential]").forEach((btn) => {
     btn.addEventListener("click", async () => checkCredentialLogin(btn.dataset.checkCredential))
   })
@@ -335,8 +337,9 @@ function renderCredential(c) {
         <label>
           <span>Режим доступа</span>
           <select data-field="access_mode">
+            ${!["native","chromium"].includes(accessMode) ? '<option value="" selected disabled>Выберите новый режим</option>' : ""}
             ${option("native", "Native HTTP", accessMode)}
-            ${option("flaresolverr", "FlareSolverr", accessMode)}
+            ${option("chromium", "Chromium", accessMode)}
           </select>
         </label>
         <label>
@@ -360,13 +363,14 @@ function renderCredential(c) {
           <span>Использовать proxy из настроек для этого трекера</span>
         </label>
         <div class="form-field form-field--wide c-muted">
-          Native использует обычные HTTP-запросы и сохраняет session cookie в базе. FlareSolverr автоматически проходит Cloudflare/JavaScript challenge и держит отдельную браузерную сессию для каждого трекера. Proxy-переключатель трекера применяется и к FlareSolverr-сессии, и к последующей загрузке .torrent.
+          Native использует обычные HTTP-запросы. Chromium сохраняет постоянный профиль для выбранного прокси и отдельную вкладку трекера.
         </div>
       </div>
       <div class="credential-footer">
         <div class="c-muted">${escapeHtml(c.type)} · обязательный: ${c.necessarily ? "да" : "нет"}</div>
         <div class="credential-actions">
           <button class="btn" type="button" data-check-credential="${c.id}">Проверить логин</button>
+          <button class="btn" type="button" data-open-browser="${c.id}">Открыть браузер</button>
           <button class="btn" type="button" data-save-credential="${c.id}">Сохранить</button>
         </div>
       </div>
@@ -375,6 +379,7 @@ function renderCredential(c) {
 
 async function saveCredential(id) {
   const card = pageContent().querySelector(`[data-credential="${cssEscape(id)}"]`)
+  if(!["native","chromium"].includes(card.querySelector('[data-field="access_mode"]').value))throw Error("Выберите Native или Chromium")
   const login = card.querySelector('[data-field="login"]').value
   const password = card.querySelector('[data-field="password"]').value
   const passkey = card.querySelector('[data-field="passkey"]').value
@@ -383,8 +388,7 @@ async function saveCredential(id) {
   const delayInput = card.querySelector('[data-field="request_delay_seconds"]')
   const request_delay_seconds = Number(delayInput.value)
   if (!Number.isInteger(request_delay_seconds) || request_delay_seconds < 1 || request_delay_seconds > 3600) {
-    showToast("Пауза между запросами должна быть от 1 до 3600 секунд", "error")
-    return
+    throw Error("Пауза между запросами должна быть от 1 до 3600 секунд")
   }
   const body = {login, passkey, access_mode, use_proxy, request_delay_seconds}
   if (password !== "") body.password = password
@@ -395,16 +399,17 @@ async function saveCredential(id) {
 
 async function checkCredentialLogin(id) {
   const card = pageContent().querySelector(`[data-credential="${cssEscape(id)}"]`)
-  await saveCredential(id)
   const mode = card.querySelector('[data-field="access_mode"]').value
   const btn = card.querySelector(`[data-check-credential="${cssEscape(id)}"]`)
   btn.disabled = true
   btn.textContent = "Проверяю…"
   try {
+    await saveCredential(id)
     const result = await api(`/api/v1/credentials/${id}/check-login`, {
       method: "POST",
       body: JSON.stringify({open_browser: false, access_mode: mode}),
     })
+    if(result.viewer_url){location.assign(result.viewer_url);return}
     const extra = []
     if (result.login_url) extra.push(`URL: ${result.login_url}`)
 	showToast([result.message || "Проверка завершена.", ...extra].join("\n"), "success", 7000)
@@ -463,7 +468,7 @@ function renderSettings(s) {
 			<input id="set-admin-password" type="password" value="" placeholder="${s.auth_password_set ? "оставить пустым, чтобы не менять" : "задайте пароль"}" ${s.auth ? "" : "disabled"}>
           </label>
           <div class="form-field c-muted">Пароль: ${s.auth_password_set ? "задан" : "не задан; авторизация не активна"}</div>
-          ${renderCheck("set-debug", "Отладка FlareSolverr", s.debug)}
+          ${renderCheck("set-debug", "Отладка", s.debug)}
           ${renderCheck("set-auto-update", "Автообновление системы", s.auto_update)}
           <label class="form-field">
             <span>HTTP timeout, сек</span>
@@ -504,7 +509,7 @@ function renderSettings(s) {
       </div>
 
 
-      <div class="card settings-section">\n        <div class="card-title">FlareSolverr</div>\n        <div class="settings-grid">\n          <label class="form-field form-field--wide">\n            <span>URL API FlareSolverr</span>\n            <input id="set-flaresolverr-url" type="text" value="${escapeAttr(s.flaresolverr_url || "http://127.0.0.1:8191/v1")}" placeholder="http://127.0.0.1:8191/v1">\n          </label>\n        </div>\n        <div class="c-muted small-note">TorrentMonitor создаёт постоянную FlareSolverr-сессию на каждый трекер. Challenge и form-login выполняются через FlareSolverr; бинарный .torrent скачивается напрямую с выданными cookies и User-Agent.</div>\n      </div>\n\n      <div class="card settings-section">
+      <div class="card settings-section">
         <div class="card-title">Torrent-клиент</div>
         <div class="settings-grid">
           ${renderCheck("set-use-torrent", "Добавлять в torrent-клиент", s.use_torrent)}
@@ -724,7 +729,6 @@ async function saveSettings(e) {
     http_timeout_seconds: Number($("#set-http-timeout").value || 15),
     monitor_interval_minutes: Number($("#set-monitor-interval").value || 15),
     post_update_script: $("#set-post-update-script").value,
-    flaresolverr_url: $("#set-flaresolverr-url").value,
     user_agent: $("#set-user-agent").value,
     proxy: $("#set-proxy").checked,
     proxy_type: $("#set-proxy-type").value,
@@ -1009,3 +1013,23 @@ function cssEscape(s) {
 init().catch((err) => {
   $("#loader").textContent = `Ошибка: ${err.message}`
 })
+
+async function openCredentialBrowser(id){
+ const card=pageContent().querySelector(`[data-credential="${cssEscape(id)}"]`);
+ try{
+   if(card.querySelector('[data-field="access_mode"]').value!=="chromium")throw Error("Сначала выберите Chromium.");
+   await saveCredential(id);
+   const result=await api(`/api/v1/credentials/${id}/check-login`,{method:"POST",body:JSON.stringify({open_browser:true,access_mode:"chromium"})});
+   if(result.viewer_url)location.assign(result.viewer_url);else throw Error(result.message||"Не удалось открыть браузер");
+ }catch(e){showToast(e.message,"error",8000)}
+}
+async function loadBrowser(){
+ const data=await api("/api/v1/browser/sessions");
+ const sessions=data.items||[];
+ const groups=Map.groupBy?Map.groupBy(sessions,t=>t.profile):sessions.reduce((m,t)=>{if(!m.has(t.profile))m.set(t.profile,[]);m.get(t.profile).push(t);return m},new Map());
+ pageContent().innerHTML=`<div class="card"><div class="card-title">Профили Chromium</div><button class="btn" id="browser-refresh">Обновить</button><button class="btn" id="browser-credentials">Учётные данные</button></div>`+
+ [...groups.values()].map(rows=>`<div class="card"><div class="card-title">${escapeHtml(rows[0].profile_label)}</div>${rows.map(t=>`<div class="credential-footer"><span>${escapeHtml(t.tracker)} · ${escapeHtml(t.status)}</span><a class="btn" href="${escapeAttr(t.viewer_url)}">Открыть вкладку</a></div>`).join("")}</div>`).join("")+
+ (!sessions.length?`<div class="card c-muted">Нет открытых вкладок. Откройте браузер из учётных данных трекера.</div>`:"");
+ $("#browser-refresh").onclick=()=>loadBrowser().catch(e=>showToast(e.message,"error"));
+ $("#browser-credentials").onclick=()=>showPage("credentials");
+}

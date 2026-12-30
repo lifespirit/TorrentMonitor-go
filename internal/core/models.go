@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"torrentmonitor-go/internal/flaresolverr"
 )
 
 type TorrentKind string
@@ -27,9 +25,8 @@ const (
 )
 
 const (
-	AccessModeNative       AccessMode = "native"
-	AccessModeFlareSolverr AccessMode = "flaresolverr"
-	AccessModeChromium     AccessMode = "chromium" // legacy alias accepted by NormalizeAccessMode
+	AccessModeNative   AccessMode = "native"
+	AccessModeChromium AccessMode = "chromium"
 )
 
 type TorrentItem struct {
@@ -221,76 +218,76 @@ type TorrentAddToClientResult struct {
 }
 
 type Settings struct {
-	Auth                          bool       `json:"auth"`
-	AuthPasswordHash              string     `json:"-"`
-	AuthPasswordSet               bool       `json:"auth_password_set"`
-	Send                          bool       `json:"send"`
-	SendWarning                   bool       `json:"send_warning"`
-	SendUpdate                    bool       `json:"send_update"`
-	TelegramEnabled               bool       `json:"telegram_enabled"`
-	TelegramBotToken              string     `json:"-"`
-	TelegramBotTokenSet           bool       `json:"telegram_bot_token_set"`
-	TelegramChatID                string     `json:"telegram_chat_id"`
-	TelegramThreadID              string     `json:"telegram_thread_id"`
-	TelegramSilent                bool       `json:"telegram_silent"`
-	TelegramUseProxy              bool       `json:"telegram_use_proxy"`
-	Proxy                         bool       `json:"proxy"`
-	ProxyAddress                  string     `json:"proxy_address"`
-	ProxyType                     string     `json:"proxy_type"`
-	UseTorrent                    bool       `json:"use_torrent"`
-	TorrentClient                 string     `json:"torrent_client"`
-	TorrentAddress                string     `json:"torrent_address"`
-	TorrentLogin                  string     `json:"torrent_login"`
-	TorrentPassword               string     `json:"torrent_password,omitempty"`
-	TorrentSessionCookie          string     `json:"-"`
-	TorrentSessionCookieExpires   *time.Time `json:"-"`
-	PathToDownload                string     `json:"path_to_download"`
-	DeleteOldFiles                bool       `json:"delete_old_files"`
-	DeleteDistribution            bool       `json:"delete_distribution"`
-	ServerAddress                 string     `json:"server_address"`
-	Debug                         bool       `json:"debug"`
-	AutoUpdate                    bool       `json:"auto_update"`
-	HTTPTimeoutSeconds            int        `json:"http_timeout_seconds"`
-	MonitorIntervalMinutes        int        `json:"monitor_interval_minutes"`
-	PostUpdateScript              string     `json:"post_update_script"`
-	FlareSolverrURL               string     `json:"flaresolverr_url"`
-	TemplateSourceURL             string     `json:"template_source_url"`
-	TemplateUpdateIntervalMinutes int        `json:"template_update_interval_minutes"`
-	TemplateDirectory             string     `json:"template_directory"`
-	UserAgent                     string     `json:"user_agent"`
+	Auth                        bool       `json:"auth"`
+	AuthPasswordHash            string     `json:"-"`
+	AuthPasswordSet             bool       `json:"auth_password_set"`
+	Send                        bool       `json:"send"`
+	SendWarning                 bool       `json:"send_warning"`
+	SendUpdate                  bool       `json:"send_update"`
+	TelegramEnabled             bool       `json:"telegram_enabled"`
+	TelegramBotToken            string     `json:"-"`
+	TelegramBotTokenSet         bool       `json:"telegram_bot_token_set"`
+	TelegramChatID              string     `json:"telegram_chat_id"`
+	TelegramThreadID            string     `json:"telegram_thread_id"`
+	TelegramSilent              bool       `json:"telegram_silent"`
+	TelegramUseProxy            bool       `json:"telegram_use_proxy"`
+	Proxy                       bool       `json:"proxy"`
+	ProxyAddress                string     `json:"proxy_address"`
+	ProxyType                   string     `json:"proxy_type"`
+	UseTorrent                  bool       `json:"use_torrent"`
+	TorrentClient               string     `json:"torrent_client"`
+	TorrentAddress              string     `json:"torrent_address"`
+	TorrentLogin                string     `json:"torrent_login"`
+	TorrentPassword             string     `json:"torrent_password,omitempty"`
+	TorrentSessionCookie        string     `json:"-"`
+	TorrentSessionCookieExpires *time.Time `json:"-"`
+	PathToDownload              string     `json:"path_to_download"`
+	DeleteOldFiles              bool       `json:"delete_old_files"`
+	DeleteDistribution          bool       `json:"delete_distribution"`
+	ServerAddress               string     `json:"server_address"`
+	Debug                       bool       `json:"debug"`
+	AutoUpdate                  bool       `json:"auto_update"`
+	HTTPTimeoutSeconds          int        `json:"http_timeout_seconds"`
+	MonitorIntervalMinutes      int        `json:"monitor_interval_minutes"`
+	PostUpdateScript            string     `json:"post_update_script"`
+
+	TemplateSourceURL             string `json:"template_source_url"`
+	TemplateUpdateIntervalMinutes int    `json:"template_update_interval_minutes"`
+	TemplateDirectory             string `json:"template_directory"`
+	UserAgent                     string `json:"user_agent"`
 }
 
 type UpdateSettingsRequest struct {
-	Auth                          *bool   `json:"auth"`
-	AdminPassword                 *string `json:"admin_password"`
-	AdminPasswordHash             *string `json:"-"`
-	Send                          *bool   `json:"send"`
-	SendWarning                   *bool   `json:"send_warning"`
-	SendUpdate                    *bool   `json:"send_update"`
-	TelegramEnabled               *bool   `json:"telegram_enabled"`
-	TelegramBotToken              *string `json:"telegram_bot_token"`
-	TelegramChatID                *string `json:"telegram_chat_id"`
-	TelegramThreadID              *string `json:"telegram_thread_id"`
-	TelegramSilent                *bool   `json:"telegram_silent"`
-	TelegramUseProxy              *bool   `json:"telegram_use_proxy"`
-	Proxy                         *bool   `json:"proxy"`
-	ProxyAddress                  *string `json:"proxy_address"`
-	ProxyType                     *string `json:"proxy_type"`
-	UseTorrent                    *bool   `json:"use_torrent"`
-	TorrentClient                 *string `json:"torrent_client"`
-	TorrentAddress                *string `json:"torrent_address"`
-	TorrentLogin                  *string `json:"torrent_login"`
-	TorrentPassword               *string `json:"torrent_password"`
-	PathToDownload                *string `json:"path_to_download"`
-	DeleteOldFiles                *bool   `json:"delete_old_files"`
-	DeleteDistribution            *bool   `json:"delete_distribution"`
-	ServerAddress                 *string `json:"server_address"`
-	Debug                         *bool   `json:"debug"`
-	AutoUpdate                    *bool   `json:"auto_update"`
-	HTTPTimeoutSeconds            *int    `json:"http_timeout_seconds"`
-	MonitorIntervalMinutes        *int    `json:"monitor_interval_minutes"`
-	PostUpdateScript              *string `json:"post_update_script"`
-	FlareSolverrURL               *string `json:"flaresolverr_url"`
+	Auth                   *bool   `json:"auth"`
+	AdminPassword          *string `json:"admin_password"`
+	AdminPasswordHash      *string `json:"-"`
+	Send                   *bool   `json:"send"`
+	SendWarning            *bool   `json:"send_warning"`
+	SendUpdate             *bool   `json:"send_update"`
+	TelegramEnabled        *bool   `json:"telegram_enabled"`
+	TelegramBotToken       *string `json:"telegram_bot_token"`
+	TelegramChatID         *string `json:"telegram_chat_id"`
+	TelegramThreadID       *string `json:"telegram_thread_id"`
+	TelegramSilent         *bool   `json:"telegram_silent"`
+	TelegramUseProxy       *bool   `json:"telegram_use_proxy"`
+	Proxy                  *bool   `json:"proxy"`
+	ProxyAddress           *string `json:"proxy_address"`
+	ProxyType              *string `json:"proxy_type"`
+	UseTorrent             *bool   `json:"use_torrent"`
+	TorrentClient          *string `json:"torrent_client"`
+	TorrentAddress         *string `json:"torrent_address"`
+	TorrentLogin           *string `json:"torrent_login"`
+	TorrentPassword        *string `json:"torrent_password"`
+	PathToDownload         *string `json:"path_to_download"`
+	DeleteOldFiles         *bool   `json:"delete_old_files"`
+	DeleteDistribution     *bool   `json:"delete_distribution"`
+	ServerAddress          *string `json:"server_address"`
+	Debug                  *bool   `json:"debug"`
+	AutoUpdate             *bool   `json:"auto_update"`
+	HTTPTimeoutSeconds     *int    `json:"http_timeout_seconds"`
+	MonitorIntervalMinutes *int    `json:"monitor_interval_minutes"`
+	PostUpdateScript       *string `json:"post_update_script"`
+
 	TemplateSourceURL             *string `json:"template_source_url"`
 	TemplateUpdateIntervalMinutes *int    `json:"template_update_interval_minutes"`
 	TemplateDirectory             *string `json:"template_directory"`
@@ -299,10 +296,13 @@ type UpdateSettingsRequest struct {
 
 func NormalizeAccessMode(mode string) AccessMode {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case string(AccessModeFlareSolverr), string(AccessModeChromium), "browser":
-		return AccessModeFlareSolverr
-	default:
+	case string(AccessModeChromium), "browser":
+		return AccessModeChromium
+	case "", string(AccessModeNative):
 		return AccessModeNative
+	default:
+		// Retired or unknown access modes are kept disabled until explicitly changed.
+		return AccessMode(strings.ToLower(strings.TrimSpace(mode)))
 	}
 }
 
@@ -319,20 +319,6 @@ func NormalizeTrackerDelay(seconds int) int {
 
 func trackerRequestDelay(cred Credential) time.Duration {
 	return time.Duration(NormalizeTrackerDelay(cred.RequestDelaySeconds)) * time.Second
-}
-
-func FlareSolverrConfigFromSettings(settings Settings) flaresolverr.Config {
-	timeout := time.Duration(settings.HTTPTimeoutSeconds) * time.Second
-	if timeout < 60*time.Second {
-		timeout = 60 * time.Second
-	}
-	return flaresolverr.Config{
-		URL:                strings.TrimSpace(settings.FlareSolverrURL),
-		Timeout:            timeout,
-		Debug:              settings.Debug,
-		MinRequestInterval: time.Second,
-		ChallengeCooldown:  30 * time.Second,
-	}
 }
 
 func defaultTemplateDirectory() string {
@@ -417,7 +403,6 @@ func DefaultSettings() Settings {
 		HTTPTimeoutSeconds:            15,
 		MonitorIntervalMinutes:        15,
 		PostUpdateScript:              "",
-		FlareSolverrURL:               envStringDefault("TM_FLARESOLVERR_URL", "http://127.0.0.1:8191/v1"),
 		TemplateSourceURL:             strings.TrimSpace(os.Getenv("TM_TEMPLATE_SOURCE_URL")),
 		TemplateUpdateIntervalMinutes: envIntDefault("TM_TEMPLATE_UPDATE_INTERVAL_MINUTES", 1440),
 		TemplateDirectory:             defaultTemplateDirectory(),
@@ -531,9 +516,6 @@ func ApplySettingsPatch(s Settings, patch UpdateSettingsRequest) Settings {
 	}
 	if patch.PostUpdateScript != nil {
 		s.PostUpdateScript = *patch.PostUpdateScript
-	}
-	if patch.FlareSolverrURL != nil {
-		s.FlareSolverrURL = strings.TrimSpace(*patch.FlareSolverrURL)
 	}
 
 	if patch.TemplateSourceURL != nil {

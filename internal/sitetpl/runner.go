@@ -345,7 +345,7 @@ type Settings struct {
 }
 
 // BrowserPageFetcher is the minimal compatibility interface used by browser-like
-// backends. FlareSolverr implements the richer BrowserRequester interface below.
+// backends. Chromium implements the richer BrowserRequester interface below.
 type BrowserPageFetcher interface {
 	FetchPage(ctx context.Context, tracker string, rawURL string) ([]byte, error)
 }
@@ -354,7 +354,7 @@ type BrowserPageWaiter interface {
 	FetchPageWait(ctx context.Context, tracker string, rawURL string, timeout time.Duration, expectedURLNeedles []string, requiredAll []string, requiredAny []string, requiredRegex string) ([]byte, error)
 }
 
-// BrowserRequester lets FlareSolverr execute tracker GET/POST requests while
+// BrowserRequester lets Chromium execute tracker GET/POST requests while
 // keeping a stable session per tracker. Legacy Chromium backends can omit it.
 type BrowserRequester interface {
 	Request(ctx context.Context, tracker, method, rawURL, postData string, cookies map[string]string, timeout time.Duration, proxyType, proxyAddress string) ([]byte, error)
@@ -367,8 +367,7 @@ type BrowserTurnstileSolver interface {
 }
 
 // BrowserDownloader performs binary downloads with the solved browser cookies
-// and User-Agent. FlareSolverr itself returns rendered HTML, so torrent files
-// are fetched by the backend's native HTTP client using that solved identity.
+// and User-Agent. Chromium downloads in the same browser session and network route.
 type BrowserDownloader interface {
 	Download(ctx context.Context, tracker string, method string, rawURL string, headers map[string]string, cookieHeader string, timeout time.Duration, proxyType, proxyAddress string) ([]byte, error)
 }
@@ -410,7 +409,7 @@ func (r *Runner) Check(ctx context.Context, req CheckRequest) (CheckResult, erro
 	if err != nil {
 		return CheckResult{}, err
 	}
-	if _, isFlareSolverr := access.(*flareSolverrSiteAccess); !isFlareSolverr {
+	if _, isChromium := access.(*chromiumSiteAccess); !isChromium {
 		if err := access.Prepare(ctx, vars, req.Settings); err != nil {
 			return CheckResult{}, err
 		}
@@ -502,9 +501,16 @@ func (r *Runner) BrowserLoginTarget(tracker string) (LoginCheckResult, error) {
 	}
 	return LoginCheckResult{
 		OK:       false,
-		Message:  "FlareSolverr выполняет challenge и логин автоматически.",
+		Message:  "Chromium выполняет challenge и логин автоматически.",
 		LoginURL: browserLoginURL(tmpl),
 	}, nil
+}
+
+func (r *Runner) TrackerScope(ctx context.Context, tracker string, delay time.Duration) context.Context {
+	if tmpl, ok := r.Registry().Get(tracker); ok {
+		tracker = tmpl.Site
+	}
+	return trackerio.WithScope(ctx, &r.limits, tracker, delay)
 }
 
 func (r *Runner) CheckLogin(ctx context.Context, req LoginCheckRequest) (LoginCheckResult, error) {
@@ -513,8 +519,11 @@ func (r *Runner) CheckLogin(ctx context.Context, req LoginCheckRequest) (LoginCh
 		return LoginCheckResult{}, fmt.Errorf("site template for %s is not registered", req.Tracker)
 	}
 	ctx = trackerio.WithScope(ctx, &r.limits, tmpl.Site, req.Settings.RequestDelay)
-	if normalizeAccessMode(req.Credential.AccessMode) == "flaresolverr" {
-		return r.checkLoginFlareSolverr(ctx, tmpl, req)
+	if normalizeAccessMode(req.Credential.AccessMode) == "chromium" {
+		return r.checkLoginChromium(ctx, tmpl, req)
+	}
+	if normalizeAccessMode(req.Credential.AccessMode) != "native" {
+		return LoginCheckResult{}, errors.New("unsupported tracker access mode; choose Native or Chromium")
 	}
 	return r.checkLoginNative(ctx, tmpl, req)
 }
@@ -535,18 +544,18 @@ func (r *Runner) checkLoginNative(ctx context.Context, tmpl Template, req LoginC
 	return LoginCheckResult{OK: true, Message: "Native-сессия авторизована.", SessionCookie: native.SessionCookie()}, nil
 }
 
-func (r *Runner) checkLoginFlareSolverr(ctx context.Context, tmpl Template, req LoginCheckRequest) (LoginCheckResult, error) {
+func (r *Runner) checkLoginChromium(ctx context.Context, tmpl Template, req LoginCheckRequest) (LoginCheckResult, error) {
 	if req.Browser == nil {
-		return LoginCheckResult{}, errors.New("flaresolverr access mode requires FlareSolverr")
+		return LoginCheckResult{}, errors.New("chromium access mode requires Chromium")
 	}
 	vars := varsFromLoginRequest(req)
-	access := &flareSolverrSiteAccess{tmpl: tmpl, browser: req.Browser, cred: req.Credential}
+	access := &chromiumSiteAccess{tmpl: tmpl, browser: req.Browser, cred: req.Credential}
 	if err := access.Prepare(ctx, vars, req.Settings); err != nil {
 		return LoginCheckResult{}, err
 	}
 	return LoginCheckResult{
 		OK:       true,
-		Message:  "FlareSolverr-сессия авторизована на трекере.",
+		Message:  "Chromium-сессия авторизована на трекере.",
 		LoginURL: browserLoginURL(tmpl),
 	}, nil
 }

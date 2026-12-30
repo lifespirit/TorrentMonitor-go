@@ -196,7 +196,7 @@ func TestEncodeFormWindows1251(t *testing.T) {
 	}
 }
 
-func TestRunnerNativeModeDoesNotFallbackToFlareSolverrForForbiddenPage(t *testing.T) {
+func TestRunnerNativeModeDoesNotFallbackToChromiumForForbiddenPage(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/topic", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -228,19 +228,19 @@ func TestRunnerNativeModeDoesNotFallbackToFlareSolverrForForbiddenPage(t *testin
 	}
 }
 
-type fakeFlareSolverrFetcher struct {
+type fakeChromiumFetcher struct {
 	calls     []string
 	html      string
 	guestHTML string
 	loggedIn  bool
 }
 
-func (f *fakeFlareSolverrFetcher) FetchPage(ctx context.Context, tracker string, rawURL string) ([]byte, error) {
+func (f *fakeChromiumFetcher) FetchPage(ctx context.Context, tracker string, rawURL string) ([]byte, error) {
 	f.calls = append(f.calls, "FETCH "+tracker+" "+rawURL)
 	return []byte(f.html), nil
 }
 
-func (f *fakeFlareSolverrFetcher) Request(ctx context.Context, tracker, method, rawURL, postData string, cookies map[string]string, timeout time.Duration, proxyType, proxyAddress string) ([]byte, error) {
+func (f *fakeChromiumFetcher) Request(ctx context.Context, tracker, method, rawURL, postData string, cookies map[string]string, timeout time.Duration, proxyType, proxyAddress string) ([]byte, error) {
 	f.calls = append(f.calls, method+" "+tracker+" "+rawURL+" "+postData)
 	if method == http.MethodPost {
 		f.loggedIn = true
@@ -252,7 +252,7 @@ func (f *fakeFlareSolverrFetcher) Request(ctx context.Context, tracker, method, 
 	return []byte(f.html), nil
 }
 
-func TestRunnerLegacyChromiumModeUsesFlareSolverrAndPerformsLogin(t *testing.T) {
+func TestRunnerLegacyChromiumModeUsesChromiumAndPerformsLogin(t *testing.T) {
 	loginCalled := false
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +265,7 @@ func TestRunnerLegacyChromiumModeUsesFlareSolverrAndPerformsLogin(t *testing.T) 
 	reg := &Registry{}
 	reg.Register(Template{
 		Version: 1,
-		Site:    "flaresolverr.test",
+		Site:    "chromium.test",
 		Kind:    "forum",
 		Mode:    ModeHTTP,
 		Auth: Auth{
@@ -273,7 +273,7 @@ func TestRunnerLegacyChromiumModeUsesFlareSolverrAndPerformsLogin(t *testing.T) 
 			Login:     &HTTPRequest{Method: "POST", URL: srv.URL + "/login", Form: map[string]string{"u": "{{ credentials.login }}", "p": "{{ credentials.password }}"}},
 		},
 		Item: ItemFlow{
-			Page: HTTPRequest{Method: "GET", URL: "https://flaresolverr.test/topic?id={{ item.torrent_id }}"},
+			Page: HTTPRequest{Method: "GET", URL: "https://chromium.test/topic?id={{ item.torrent_id }}"},
 			Extract: map[string]Extract{
 				"title":      {Selector: "title", Cleanup: []CleanupRule{{TrimSuffix: " :: Test"}}},
 				"updated_at": {Selector: "body", Regex: `([0-9]{2}-[А-Яа-я]{3}-[0-9]{2} [0-9]{2}:[0-9]{2})`, Layout: "02-Jan-06 15:04", Locale: "ru"},
@@ -282,12 +282,12 @@ func TestRunnerLegacyChromiumModeUsesFlareSolverrAndPerformsLogin(t *testing.T) 
 	})
 
 	old := time.Date(2026, 6, 24, 10, 0, 0, 0, time.Local)
-	solver := &fakeFlareSolverrFetcher{
-		html:      `<html><head><title>FlareSolverr Release :: Test</title></head><body><span>25-Июн-26 14:30</span></body></html>`,
+	solver := &fakeChromiumFetcher{
+		html:      `<html><head><title>Chromium Release :: Test</title></head><body><span>25-Июн-26 14:30</span></body></html>`,
 		guestHTML: `<html><body><input name="login_username"><input name="login_password"></body></html>`,
 	}
 	result, err := NewRunner(WithRegistry(reg)).Check(context.Background(), CheckRequest{
-		Item:       Item{Tracker: "flaresolverr.test", TorrentID: "42", Name: "Old", UpdatedAt: &old},
+		Item:       Item{Tracker: "chromium.test", TorrentID: "42", Name: "Old", UpdatedAt: &old},
 		Credential: Credential{Login: "user", Password: "pass", AccessMode: "chromium"},
 		Settings:   Settings{UserAgent: "tm-test", Timeout: 5 * time.Second},
 		Browser:    solver,
@@ -296,10 +296,10 @@ func TestRunnerLegacyChromiumModeUsesFlareSolverrAndPerformsLogin(t *testing.T) 
 		t.Fatalf("Check returned error: %v", err)
 	}
 	if loginCalled {
-		t.Fatalf("native login endpoint was called in FlareSolverr mode")
+		t.Fatalf("native login endpoint was called in Chromium mode")
 	}
 	if len(solver.calls) != 4 {
-		t.Fatalf("FlareSolverr calls = %v, want GET topic + GET login preflight + POST login + GET topic retry", solver.calls)
+		t.Fatalf("Chromium calls = %v, want GET topic + GET login preflight + POST login + GET topic retry", solver.calls)
 	}
 	if !strings.HasPrefix(solver.calls[0], "GET ") || !strings.Contains(solver.calls[0], "/topic") {
 		t.Fatalf("unexpected first topic call: %v", solver.calls)
@@ -313,34 +313,34 @@ func TestRunnerLegacyChromiumModeUsesFlareSolverrAndPerformsLogin(t *testing.T) 
 	if !strings.HasPrefix(solver.calls[3], "GET ") || !strings.Contains(solver.calls[3], "/topic") {
 		t.Fatalf("unexpected topic retry: %v", solver.calls)
 	}
-	if !result.Updated || result.Title != "FlareSolverr Release" {
+	if !result.Updated || result.Title != "Chromium Release" {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 }
 
-func TestFlareSolverrAuthorizedTopicSkipsAuthCheck(t *testing.T) {
+func TestChromiumAuthorizedTopicSkipsAuthCheck(t *testing.T) {
 	reg := &Registry{}
 	reg.Register(Template{
 		Version: 1,
-		Site:    "flaresolverr-authorized.test",
+		Site:    "chromium-authorized.test",
 		Kind:    "forum",
 		Mode:    ModeHTTP,
 		Auth: Auth{
-			Check:     &HTTPRequest{Method: "GET", URL: "https://flaresolverr-authorized.test/index", Success: MatchRules{Contains: "logout"}},
+			Check:     &HTTPRequest{Method: "GET", URL: "https://chromium-authorized.test/index", Success: MatchRules{Contains: "logout"}},
 			LoggedOut: MatchRules{ContainsAll: []string{"login_username", "login_password"}},
-			Login:     &HTTPRequest{Method: "POST", URL: "https://flaresolverr-authorized.test/login"},
+			Login:     &HTTPRequest{Method: "POST", URL: "https://chromium-authorized.test/login"},
 		},
 		Item: ItemFlow{
-			Page: HTTPRequest{Method: "GET", URL: "https://flaresolverr-authorized.test/topic"},
+			Page: HTTPRequest{Method: "GET", URL: "https://chromium-authorized.test/topic"},
 			Extract: map[string]Extract{
 				"title": {Selector: "title"},
 			},
 		},
 	})
-	solver := &fakeFlareSolverrFetcher{html: `<html><head><title>Already logged in</title></head><body>ok</body></html>`, loggedIn: true}
+	solver := &fakeChromiumFetcher{html: `<html><head><title>Already logged in</title></head><body>ok</body></html>`, loggedIn: true}
 	if _, err := NewRunner(WithRegistry(reg)).Check(context.Background(), CheckRequest{
-		Item:       Item{Tracker: "flaresolverr-authorized.test", TorrentID: "1", Name: "Old"},
-		Credential: Credential{Login: "user", Password: "pass", AccessMode: "flaresolverr"},
+		Item:       Item{Tracker: "chromium-authorized.test", TorrentID: "1", Name: "Old"},
+		Credential: Credential{Login: "user", Password: "pass", AccessMode: "chromium"},
 		Settings:   Settings{Timeout: 5 * time.Second},
 		Browser:    solver,
 	}); err != nil {
@@ -351,7 +351,7 @@ func TestFlareSolverrAuthorizedTopicSkipsAuthCheck(t *testing.T) {
 	}
 }
 
-type fakeTurnstileFlareSolverr struct {
+type fakeTurnstileChromium struct {
 	calls      []string
 	loggedIn   bool
 	postData   string
@@ -359,11 +359,11 @@ type fakeTurnstileFlareSolverr struct {
 	captchaURL string
 }
 
-func (f *fakeTurnstileFlareSolverr) FetchPage(ctx context.Context, tracker string, rawURL string) ([]byte, error) {
+func (f *fakeTurnstileChromium) FetchPage(ctx context.Context, tracker string, rawURL string) ([]byte, error) {
 	return f.Request(ctx, tracker, http.MethodGet, rawURL, "", nil, 0, "", "")
 }
 
-func (f *fakeTurnstileFlareSolverr) Request(ctx context.Context, tracker, method, rawURL, postData string, cookies map[string]string, timeout time.Duration, proxyType, proxyAddress string) ([]byte, error) {
+func (f *fakeTurnstileChromium) Request(ctx context.Context, tracker, method, rawURL, postData string, cookies map[string]string, timeout time.Duration, proxyType, proxyAddress string) ([]byte, error) {
 	f.calls = append(f.calls, method+" "+rawURL)
 	if method == http.MethodPost {
 		f.postData = postData
@@ -379,15 +379,15 @@ func (f *fakeTurnstileFlareSolverr) Request(ctx context.Context, tracker, method
 	return []byte("page"), nil
 }
 
-func (f *fakeTurnstileFlareSolverr) SolveTurnstile(ctx context.Context, tracker, rawURL string, cookies map[string]string, tabsTillVerify int, timeout time.Duration, proxyType, proxyAddress string) (string, error) {
+func (f *fakeTurnstileChromium) SolveTurnstile(ctx context.Context, tracker, rawURL string, cookies map[string]string, tabsTillVerify int, timeout time.Duration, proxyType, proxyAddress string) (string, error) {
 	f.calls = append(f.calls, "TURNSTILE "+rawURL)
 	f.tabs = tabsTillVerify
 	f.captchaURL = rawURL
 	return "token-123", nil
 }
 
-func TestFlareSolverrPrepareSolvesTurnstileBeforeLogin(t *testing.T) {
-	solver := &fakeTurnstileFlareSolverr{}
+func TestChromiumPrepareSolvesTurnstileBeforeLogin(t *testing.T) {
+	solver := &fakeTurnstileChromium{}
 	tmpl := Template{
 		Version: 1,
 		Site:    "nnm.test",
@@ -410,7 +410,7 @@ func TestFlareSolverrPrepareSolvesTurnstileBeforeLogin(t *testing.T) {
 			},
 		},
 	}
-	access := &flareSolverrSiteAccess{
+	access := &chromiumSiteAccess{
 		tmpl:    tmpl,
 		browser: solver,
 		cred:    Credential{Login: "user", Password: "pass"},

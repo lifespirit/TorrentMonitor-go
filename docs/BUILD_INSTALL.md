@@ -2,7 +2,7 @@
 
 ## Требования
 
-Для SQLite-сборки нужны Go 1.22+, C-компилятор, `pkg-config`, SQLite 3 с заголовками и Git. Для режима FlareSolverr нужен отдельно запущенный сервис FlareSolverr.
+Для SQLite-сборки нужны Go 1.22+, C-компилятор, `pkg-config`, SQLite 3 с заголовками и Git. Для режима Chromium нужен установленный локально Chromium.
 
 Arch Linux:
 
@@ -55,7 +55,7 @@ GOMAXPROCS=2 CGO_ENABLED=1 go build \
   ./cmd/torrentmonitor
 ```
 
-На устройстве с небольшим объёмом RAM перед сборкой полезно включить swap/zram. После установки Go и компилятор можно удалить. Для минимальной нагрузки используйте режим **Native HTTP**; FlareSolverr можно держать на другом хосте.
+На устройстве с небольшим объёмом RAM перед сборкой полезно включить swap/zram. После установки Go и компилятор можно удалить. Для минимальной нагрузки используйте режим **Native HTTP**.
 
 ### Кросс-компиляция
 
@@ -72,15 +72,21 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
 
 Запускайте её с `TM_STORE=json`.
 
-## FlareSolverr
+## Chromium
 
-После запуска FlareSolverr укажите его API в веб-интерфейсе или через переменную окружения:
+На Arch Linux установите браузер: `sudo pacman -S --needed chromium`. На сервере без графического сеанса он запускается в headless-режиме. Не запускайте TorrentMonitor от root; Chromium сохраняет штатную песочницу.
+
+Опциональные переменные systemd:
 
 ```ini
-Environment=TM_FLARESOLVERR_URL=http://127.0.0.1:8191/v1
+Environment=TM_BROWSER_BINARY=/usr/bin/chromium
+Environment=TM_BROWSER_PROFILE_BASE=/var/lib/torrentmonitor/browser
+Environment=TM_BROWSER_HEADLESS=true
 ```
 
-FlareSolverr не обязан работать на том же хосте, что и TorrentMonitor, но для Cloudflare-защищённой загрузки `.torrent` у них должен совпадать внешний IP. Проще всего запускать их на одном хосте или использовать один и тот же proxy. Не публикуйте API FlareSolverr напрямую в интернет.
+Без переопределения постоянные профили находятся в `/var/lib/torrentmonitor/.local/share/torrentmonitor-go/browser/`. Этот каталог должен быть доступен на запись пользователю сервиса. Не удаляйте его при обновлении. Профили содержат cookies и другие данные авторизации; ограничьте права доступа и храните резервные копии безопасно.
+
+Включите пароль в настройках панели, затем выберите Chromium в учётных данных трекера и откройте браузер. DevTools доступен только на loopback с динамическим портом; не проксируйте его отдельно. Режим FlareSolverr более не поддерживается, старые записи переключаются вручную.
 
 ## Системный пользователь и каталоги
 
@@ -149,4 +155,4 @@ sudo install -m0755 torrentmonitor-go /usr/bin/torrentmonitor-go
 sudo systemctl start torrentmonitor.service
 ```
 
-Перед крупным обновлением остановите сервис и сохраните базу вместе с файлами `-wal` и `-shm`.
+Перед крупным обновлением остановите сервис и сохраните базу вместе с файлами `-wal` и `-shm`, а также каталог постоянных профилей Chromium.

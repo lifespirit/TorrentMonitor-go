@@ -11,7 +11,7 @@ domains:
   - nnm-club.ws
 
 defaults:
-  access_mode: flaresolverr
+  access_mode: chromium
   timezone: Europe/Moscow
   page_timeout_seconds: 30
 

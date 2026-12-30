@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"time"
 
+	"torrentmonitor-go/internal/browserbroker"
 	"torrentmonitor-go/internal/core"
-	"torrentmonitor-go/internal/flaresolverr"
 	"torrentmonitor-go/internal/scheduler"
 	"torrentmonitor-go/internal/store"
 	"torrentmonitor-go/internal/web"
@@ -26,7 +26,7 @@ type App struct {
 	logger    *slog.Logger
 	httpSrv   *http.Server
 	scheduler *scheduler.Scheduler
-	solver    *flaresolverr.Client
+	browser   *browserbroker.Manager
 }
 
 func New(cfg Config, logger *slog.Logger) (*App, error) {
@@ -58,9 +58,9 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		settings = core.DefaultSettings()
 	}
 
-	solver := flaresolverr.New(core.FlareSolverrConfigFromSettings(settings), logger)
+	browser := browserbroker.New(browserbroker.ConfigFromEnv(), logger)
 
-	svc := core.NewServiceWithSolver(repo, logger, nil, solver)
+	svc := core.NewServiceWithBrowser(repo, logger, nil, browser)
 	if res, err := svc.ReloadTemplatesFromSettings(context.Background()); err != nil {
 		logger.Warn("failed to load external templates", "error", err)
 	} else if res.Loaded > 0 {
@@ -78,13 +78,13 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		TemplateInterval: templateInterval,
 	}, svc, logger)
 
-	srv := web.NewServer(web.Config{}, svc, sch, logger)
+	srv := web.NewServer(web.Config{Browser: browser}, svc, sch, logger)
 
 	return &App{
 		cfg:       cfg,
 		logger:    logger,
 		scheduler: sch,
-		solver:    solver,
+		browser:   browser,
 		httpSrv: &http.Server{
 			Addr:              cfg.ListenAddr,
 			Handler:           srv.Handler(),
@@ -94,8 +94,8 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 }
 
 func (a *App) Start(ctx context.Context) error {
-	if a.solver != nil {
-		defer a.solver.Close()
+	if a.browser != nil {
+		defer a.browser.Close()
 	}
 	a.scheduler.Start(ctx)
 

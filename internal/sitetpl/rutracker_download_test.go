@@ -45,7 +45,7 @@ func TestRuTrackerDownloadsWithPostWhenOnlyTitleChanges(t *testing.T) {
 			UpdatedAt:   &old,
 			UpdateTitle: true,
 		},
-		Credential: Credential{AccessMode: "flaresolverr"},
+		Credential: Credential{AccessMode: "chromium"},
 		Browser:    browser,
 		Settings:   Settings{Timeout: 5 * time.Second},
 	})
