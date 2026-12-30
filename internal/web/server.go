@@ -73,6 +73,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.apiBootstrap)
 	s.mux.HandleFunc("GET /browser/session/{id}", s.browserPage)
 	s.mux.HandleFunc("GET /api/v1/browser/sessions", s.browserList)
+	s.mux.HandleFunc("POST /api/v1/browser/manual-tabs", s.browserManualTab)
 	s.mux.HandleFunc("GET /api/v1/browser/sessions/{id}", s.browserAction)
 	s.mux.HandleFunc("GET /api/v1/browser/sessions/{id}/{action}", s.browserAction)
 	s.mux.HandleFunc("POST /api/v1/browser/sessions/{id}/{action}", s.browserAction)

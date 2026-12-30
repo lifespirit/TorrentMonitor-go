@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"torrentmonitor-go/internal/browserbroker"
@@ -53,7 +54,11 @@ func (s *Server) browserList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"items": s.cfg.Browser.List()}, nil)
+	if err := s.registerBrowserProfiles(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"items": s.cfg.Browser.List(), "profiles": s.cfg.Browser.Profiles()}, nil)
 }
 func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
 	if !s.allowBrowser(w, r) {
@@ -105,6 +110,12 @@ func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
 		}
 		e := b.Input(ctx, id, ev)
 		reply(map[string]bool{"ok": e == nil}, e)
+	case r.Method == http.MethodPost && action == "close":
+		e := b.CloseManualTab(ctx, id)
+		reply(map[string]bool{"ok": e == nil}, e)
+	case r.Method == http.MethodPost && (action == "back" || action == "forward" || action == "reload"):
+		e := b.NavigateHistory(ctx, id, action)
+		reply(map[string]bool{"ok": e == nil}, e)
 	case r.Method == http.MethodPost && action == "navigate":
 		var req struct {
 			URL string `json:"url"`
@@ -118,4 +129,57 @@ func (s *Server) browserAction(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// Current settings can describe a profile even before any torrent has been
+// checked. Historical routes are separately restored by the manager.
+func (s *Server) registerBrowserProfiles(ctx context.Context) error {
+	if err := s.cfg.Browser.RegisterProfile("", ""); err != nil {
+		return err
+	}
+	settings, err := s.core.GetSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(settings.ProxyAddress) != "" {
+		kind := settings.ProxyType
+		if strings.TrimSpace(kind) == "" {
+			kind = "http"
+		}
+		if err = s.cfg.Browser.RegisterProfile(kind, settings.ProxyAddress); err != nil {
+			// A bad proxy configuration must not hide direct and existing profiles.
+			s.logger.Warn("cannot register configured Chromium proxy profile", "error", err)
+		}
+	}
+	return nil
+}
+func (s *Server) browserManualTab(w http.ResponseWriter, r *http.Request) {
+	if !s.allowBrowser(w, r) {
+		return
+	}
+	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		writeError(w, http.StatusForbidden, "cross-site browser control is not allowed")
+		return
+	}
+	var req struct {
+		Profile string `json:"profile"`
+		URL     string `json:"url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeError(w, 400, "invalid manual tab request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+	if err := s.registerBrowserProfiles(ctx); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	info, err := s.cfg.Browser.ManualTab(ctx, req.Profile, req.URL)
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, info, nil)
 }

@@ -81,12 +81,34 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
 ```ini
 Environment=TM_BROWSER_BINARY=/usr/bin/chromium
 Environment=TM_BROWSER_PROFILE_BASE=/var/lib/torrentmonitor/browser
-Environment=TM_BROWSER_HEADLESS=true
+Environment=TM_BROWSER_PLATFORM=headless
 ```
 
 Без переопределения постоянные профили находятся в `/var/lib/torrentmonitor/.local/share/torrentmonitor-go/browser/`. Этот каталог должен быть доступен на запись пользователю сервиса. Не удаляйте его при обновлении. Профили содержат cookies и другие данные авторизации; ограничьте права доступа и храните резервные копии безопасно.
 
 Включите пароль в настройках панели, затем выберите Chromium в учётных данных трекера и откройте браузер. DevTools доступен только на loopback с динамическим портом; не проксируйте его отдельно. Режим FlareSolverr более не поддерживается, старые записи переключаются вручную.
+
+### Weston Headless (Wayland)
+
+Установите `weston`, запустите отдельный композитор от пользователя сервиса (пример: [torrentmonitor-weston.service](torrentmonitor-weston.service)) и укажите в drop-in TorrentMonitor:
+
+```ini
+[Unit]
+Requires=torrentmonitor-weston.service
+After=torrentmonitor-weston.service
+
+[Service]
+Environment=XDG_RUNTIME_DIR=/run/torrentmonitor-wayland
+Environment=WAYLAND_DISPLAY=wayland-tm
+Environment=TM_BROWSER_PLATFORM=wayland
+Environment=TM_BROWSER_BINARY=/usr/bin/chromium
+```
+
+При `TM_BROWSER_PLATFORM=wayland` Chromium получает штатный параметр выбора Wayland; отдельная обёртка не нужна. Для X11 укажите `x11` и настройте DISPLAY/Xauthority. Для headless — `headless`. Явная платформа имеет приоритет над прежним `TM_BROWSER_HEADLESS`. Сам Weston работает без монитора; не открывайте наружу интерфейс DevTools.
+
+Реестр профилей доступен независимо от запущенных процессов. Создание ручной вкладки запускает Chromium при необходимости и использует тот же каталог и прокси, что и автоматические вкладки. Закрывается только ручная вкладка. Опрос других вкладок не останавливается; cookies являются общими для одного профиля и сайта. Ручная вкладка в панели остаётся вкладкой CDP-управляемого Chromium, а не отдельным обычным браузером.
+
+Bootstrap 5.3.8 и его MIT-лицензия включены в бинарник, загрузки с CDN не нужны.
 
 ## Системный пользователь и каталоги
 

@@ -40,7 +40,8 @@ func (e *NeedsInteractionError) Error() string { return e.Message }
 type Config struct {
 	Binary      string
 	ProfileBase string
-	Headless    bool
+	Headless    bool   // compatibility with TM_BROWSER_HEADLESS
+	Platform    string // auto, headless, wayland, x11
 }
 
 type Manager struct {
@@ -52,15 +53,16 @@ type Manager struct {
 	limits   trackerio.Limiter
 }
 type profile struct {
-	route    route
-	path     string
-	cfg      Config
-	logger   *slog.Logger
-	mu       sync.Mutex
-	endpoint string
-	cmd      *exec.Cmd
-	done     chan struct{}
-	tabs     map[string]*tab
+	route      route
+	path       string
+	cfg        Config
+	logger     *slog.Logger
+	mu         sync.Mutex
+	endpoint   string
+	cmd        *exec.Cmd
+	done       chan struct{}
+	tabs       map[string]*tab
+	manualTabs map[string]*tab
 }
 type route struct{ Key, Label, Proxy string }
 type SessionInfo struct {
@@ -72,6 +74,7 @@ type SessionInfo struct {
 	Title        string `json:"title"`
 	Status       string `json:"status"`
 	ViewerURL    string `json:"viewer_url"`
+	Manual       bool   `json:"manual"`
 }
 type tab struct {
 	id, tracker string
@@ -111,7 +114,9 @@ func New(cfg Config, logger *slog.Logger) *Manager {
 			cfg.ProfileBase = filepath.Join(base, "torrentmonitor-go", "browser")
 		}
 	}
-	return &Manager{cfg: cfg, logger: logger, profiles: map[string]*profile{}}
+	m := &Manager{cfg: cfg, logger: logger, profiles: map[string]*profile{}}
+	m.loadProfiles()
+	return m
 }
 
 // ConfigFromEnv selects ordinary display-mode Chromium on a graphical host,
@@ -124,7 +129,11 @@ func ConfigFromEnv() Config {
 	case "false", "0", "no":
 		headless = false
 	}
-	return Config{Headless: headless}
+	platform := strings.ToLower(strings.TrimSpace(os.Getenv("TM_BROWSER_PLATFORM")))
+	if platform == "auto" {
+		headless = os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == ""
+	}
+	return Config{Headless: headless, Platform: platform}
 }
 
 func networkRoute(kind, address string) (route, error) {
@@ -190,7 +199,10 @@ func (m *Manager) profileFor(kind, address string) (*profile, error) {
 	if m.cfg.ProfileBase == "" {
 		return nil, errors.New("persistent Chromium profile directory is not configured")
 	}
-	p := &profile{route: rt, path: filepath.Join(m.cfg.ProfileBase, rt.Key), cfg: m.cfg, logger: m.logger, tabs: map[string]*tab{}}
+	p := m.newProfile(rt)
+	if err := p.persistRoute(); err != nil {
+		return nil, err
+	}
 	m.profiles[rt.Key] = p
 	return p, nil
 }
@@ -208,6 +220,9 @@ func (m *Manager) getTab(ctx context.Context, tracker, kind, address string) (*t
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if m.isClosed() {
+		return nil, errors.New("browser manager is closed")
+	}
 	if err = p.start(ctx); err != nil {
 		return nil, err
 	}
@@ -231,11 +246,21 @@ func (m *Manager) getTab(ctx context.Context, tracker, kind, address string) (*t
 			return t, nil
 		}
 	}
+	t, err := p.newTab(ctx, tracker, false)
+	if err != nil {
+		return nil, err
+	}
+	p.tabs[tracker] = t
+	return t, nil
+}
+
+// newTab is called with p.mu held, and never starts another Chromium.
+func (p *profile) newTab(ctx context.Context, tracker string, manual bool) (*tab, error) {
 	var target struct {
 		ID        string `json:"id"`
 		WebSocket string `json:"webSocketDebuggerUrl"`
 	}
-	if err = devtools(ctx, p.endpoint, http.MethodPut, "/json/new?about:blank", &target); err != nil {
+	if err := devtools(ctx, p.endpoint, http.MethodPut, "/json/new?about:blank", &target); err != nil {
 		return nil, err
 	}
 	if target.ID == "" || target.WebSocket == "" {
@@ -248,7 +273,10 @@ func (m *Manager) getTab(ctx context.Context, tracker, kind, address string) (*t
 	}
 	id := randomID()
 	t := &tab{id: id, tracker: tracker, p: p, target: target.ID, cdp: cdp, documents: map[string]documentResponse{}}
-	t.info = SessionInfo{ID: id, Tracker: tracker, Profile: p.route.Key, ProfileLabel: p.route.Label, Status: "idle", ViewerURL: "/browser/session/" + id}
+	t.info = SessionInfo{ID: id, Tracker: tracker, Profile: p.route.Key, ProfileLabel: p.route.Label, Status: "idle", ViewerURL: "/browser/session/" + id, URL: "about:blank", Manual: manual}
+	if manual {
+		t.info.Status = "needs_interaction"
+	}
 	go t.events()
 	for _, method := range []string{"Page.enable", "Network.enable", "Runtime.enable"} {
 		if _, err = cdp.Call(ctx, method, nil); err != nil {
@@ -257,7 +285,6 @@ func (m *Manager) getTab(ctx context.Context, tracker, kind, address string) (*t
 			return nil, err
 		}
 	}
-	p.tabs[tracker] = t
 	return t, nil
 }
 
@@ -273,10 +300,13 @@ func (p *profile) start(ctx context.Context) error {
 	if p.done != nil {
 		select {
 		case <-p.done:
-			for _, t := range p.tabs {
-				_ = t.cdp.Close()
+			for _, tabs := range []map[string]*tab{p.tabs, p.manualTabs} {
+				for _, t := range tabs {
+					_ = t.cdp.Close()
+				}
 			}
 			p.tabs = map[string]*tab{}
+			p.manualTabs = map[string]*tab{}
 			p.done = nil
 			p.endpoint = ""
 		default:
@@ -305,8 +335,15 @@ func (p *profile) start(ctx context.Context) error {
 		return errors.New("Chromium binary not found; install chromium or set TM_BROWSER_BINARY")
 	}
 	args := []string{"--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--user-data-dir=" + p.path, "--no-first-run", "--no-default-browser-check", "--window-size=1280,900", "--force-device-scale-factor=1"}
-	if p.cfg.Headless {
+	platform, err := p.cfg.launchPlatform()
+	if err != nil {
+		return err
+	}
+	switch platform {
+	case "headless":
 		args = append(args, "--headless=new")
+	case "wayland", "x11":
+		args = append(args, "--ozone-platform="+platform)
 	}
 	if p.route.Proxy == "" {
 		args = append(args, "--no-proxy-server")
@@ -319,9 +356,11 @@ func (p *profile) start(ctx context.Context) error {
 	if err := os.Remove(active); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	p.logger.Info("starting Chromium", "profile", p.route.Key, "platform", platform, "binary", binary, "cdp", "loopback")
 	cmd := exec.Command(binary, args...)
 	// Do not disable Chromium's sandbox or expose the DevTools listener.
 	cmd.Stdout = io.Discard
+	// Preserve startup diagnostics without logging URLs, cookies or command payloads.
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
 		return err
@@ -375,7 +414,7 @@ func (p *profile) start(ctx context.Context) error {
 					}
 				}
 			}
-			p.logger.Info("Chromium ready", "profile", p.route.Key, "headless", p.cfg.Headless)
+			p.logger.Info("Chromium ready", "profile", p.route.Key, "platform", platform)
 			return nil
 		}
 	}
@@ -412,11 +451,13 @@ func (m *Manager) allTabs() []*tab {
 	var ts []*tab
 	for _, p := range ps {
 		p.mu.Lock()
-		for _, t := range p.tabs {
-			select {
-			case <-t.cdp.closed:
-			default:
-				ts = append(ts, t)
+		for _, tabs := range []map[string]*tab{p.tabs, p.manualTabs} {
+			for _, t := range tabs {
+				select {
+				case <-t.cdp.closed:
+				default:
+					ts = append(ts, t)
+				}
 			}
 		}
 		p.mu.Unlock()
@@ -504,8 +545,10 @@ func (m *Manager) Close() {
 					_ = p.cmd.Process.Kill()
 				}
 			}
-			for _, t := range p.tabs {
-				_ = t.cdp.Close()
+			for _, tabs := range []map[string]*tab{p.tabs, p.manualTabs} {
+				for _, t := range tabs {
+					_ = t.cdp.Close()
+				}
 			}
 		}(p)
 	}

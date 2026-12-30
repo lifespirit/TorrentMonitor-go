@@ -2,21 +2,38 @@
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Браузер — TorrentMonitor</title><script src="/assets/theme.js"></script>
+<link rel="stylesheet" href="/assets/bootstrap.min.css">
 <link rel="stylesheet" href="/assets/style.css">
-<style>
-.viewer{max-width:1320px;margin:auto;padding:16px;display:grid;gap:12px}.viewer-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.viewer-controls label{display:grid;gap:4px;flex:1;min-width:180px}.viewer-screen{width:100%;display:block;cursor:pointer;outline:none;border-radius:4px;background:#1a1c20;min-height:180px;object-fit:contain;touch-action:none}.viewer-screen:focus{outline:2px solid #6098ff}.viewer-status{overflow-wrap:anywhere;min-height:1.5em}
-</style></head><body>
+</head><body>
 <main class="viewer">
-  <div class="viewer-controls"><a class="btn" href="/">TorrentMonitor</a><h2 style="margin:0">Браузер</h2></div>
-  <div class="card viewer-controls">
-    <label>Профиль<select id="profile"></select></label>
-    <label>Трекер / вкладка<select id="tracker"></select></label>
-    <button class="btn" id="pause">Ручной режим</button>
-    <button class="btn btn--primary" id="done">Завершить ручной режим</button>
+  <header class="d-flex flex-wrap gap-2 align-items-center mb-3">
+    <a class="btn btn-outline-secondary" href="/?page=browser">Все профили</a>
+    <h1 class="h4 mb-0 me-auto">Браузер</h1>
+    <span id="profile-status" class="badge text-bg-secondary"></span>
+  </header>
+  <div class="card shadow-sm">
+    <div class="card-body d-grid gap-2">
+      <div class="d-flex flex-wrap gap-2 align-items-end">
+        <label class="flex-grow-1"><span class="form-label">Профиль</span><select class="form-select" id="profile"></select></label>
+        <button class="btn btn-primary" id="new-tab" type="button">+ Новая вкладка</button>
+      </div>
+      <nav id="tabs" class="nav nav-tabs browser-tabs" aria-label="Вкладки профиля"></nav>
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <button class="btn btn-outline-secondary" id="back" type="button" aria-label="Назад" title="Назад">←</button>
+        <button class="btn btn-outline-secondary" id="forward" type="button" aria-label="Вперёд" title="Вперёд">→</button>
+        <button class="btn btn-outline-secondary" id="reload" type="button" aria-label="Обновить" title="Обновить">↻</button>
+        <form class="input-group browser-address" id="navigation">
+          <input class="form-control" id="address" type="url" aria-label="Адрес" placeholder="https://example.org" required spellcheck="false">
+          <button class="btn btn-outline-primary" id="navigate" type="submit">Перейти</button>
+        </form>
+        <button class="btn btn-outline-primary" id="pause" type="button">Ручной режим</button>
+        <button class="btn btn-success" id="done" type="button">Продолжить мониторинг</button>
+        <button class="btn btn-outline-danger" id="close-tab" type="button" hidden>Закрыть вкладку</button>
+      </div>
+      <div class="small text-body-secondary viewer-status" id="status" role="status"></div>
+      <div class="alert alert-secondary mb-0" id="message" role="status" hidden></div>
+      <img id="screen" class="viewer-screen" tabindex="0" alt="Изображение вкладки Chromium" hidden>
+      <div id="empty-view" class="text-body-secondary bg-body-tertiary rounded p-5 text-center" hidden>Выберите или создайте вкладку для просмотра.</div>
+    </div>
   </div>
-  <form class="card viewer-controls" id="navigation"><label>Адрес<input id="address" type="url" required spellcheck="false"></label><button class="btn" id="navigate" type="submit">Перейти</button></form>
-  <div class="viewer-status c-muted" id="status" role="status"></div>
-  <div class="viewer-status" id="message" role="alert" hidden></div>
-  <img id="screen" class="viewer-screen" tabindex="0" alt="Изображение вкладки Chromium">
-  <p class="c-muted">Щёлкните по изображению для ввода с клавиатуры. Пока действует ручной режим, автоматический опрос этой вкладки приостановлен. Остальные трекеры работают.</p>
-</main><script src="/assets/browser.js"></script></body></html>
+</main><script src="/assets/bootstrap.bundle.min.js"></script><script src="/assets/browser.js"></script></body></html>

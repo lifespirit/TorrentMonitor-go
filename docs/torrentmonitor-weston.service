@@ -1,0 +1,20 @@
+[Unit]
+Description=Weston Headless for TorrentMonitor
+Before=torrentmonitor.service
+
+[Service]
+Type=simple
+User=torrentmonitor
+Group=torrentmonitor
+Environment=HOME=/var/lib/torrentmonitor
+Environment=XDG_RUNTIME_DIR=/run/torrentmonitor-wayland
+RuntimeDirectory=torrentmonitor-wayland
+RuntimeDirectoryMode=0700
+
+ExecStart=/usr/bin/weston --backend=headless --renderer=pixman --socket=wayland-tm --width=1920 --height=1080 --idle-time=0 --no-config
+ExecStartPost=/usr/bin/bash -c 'for ((i=0;i<100;i++)); do [[ -S /run/torrentmonitor-wayland/wayland-tm ]] && exit 0; sleep 0.1; done; exit 1'
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

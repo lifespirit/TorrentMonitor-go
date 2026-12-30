@@ -502,6 +502,9 @@ func (m *Manager) Done(ctx context.Context, id string) (SessionInfo, error) {
 	}
 	t.op.Lock()
 	defer t.op.Unlock()
+	if t.snapshot().Manual {
+		return t.snapshot(), errors.New("extra manual tabs have no automatic monitor; close the tab instead")
+	}
 	p, e := t.page(ctx)
 	if e != nil {
 		return t.snapshot(), e
