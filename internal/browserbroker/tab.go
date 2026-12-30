@@ -608,12 +608,14 @@ func (m *Manager) Navigate(ctx context.Context, id, raw string) error {
 	if t.snapshot().Status != "needs_interaction" {
 		return errors.New("tracker is not paused for manual input")
 	}
-	// Viewer belongs to a tracker. Do not turn it into an unrestricted internal-network browser.
-	if !sameOrigin(t.snapshot().URL, raw) {
-		return errors.New("navigation must stay on the current tracker origin")
+	// The authenticated manual viewer can visit another HTTP(S) site using
+	// the same profile and tab. Automated requests retain their origin checks.
+	raw = strings.TrimSpace(raw)
+	if _, e = t.navigate(ctx, raw); e != nil {
+		return e
 	}
-	_, e = t.navigate(ctx, raw)
-	return e
+	t.setPage(raw, "")
+	return nil
 }
 
 func (t *tab) stopLoading(operationErr error) {

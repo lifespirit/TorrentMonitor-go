@@ -14,8 +14,9 @@
     <button class="btn" id="pause">Ручной режим</button>
     <button class="btn btn--primary" id="done">Завершить ручной режим</button>
   </div>
-  <div class="card viewer-controls"><label>Адрес<input id="address" type="url"></label><button class="btn" id="navigate">Перейти</button></div>
+  <form class="card viewer-controls" id="navigation"><label>Адрес<input id="address" type="url" required spellcheck="false"></label><button class="btn" id="navigate" type="submit">Перейти</button></form>
   <div class="viewer-status c-muted" id="status" role="status"></div>
+  <div class="viewer-status" id="message" role="alert" hidden></div>
   <img id="screen" class="viewer-screen" tabindex="0" alt="Изображение вкладки Chromium">
   <p class="c-muted">Щёлкните по изображению для ввода с клавиатуры. Пока действует ручной режим, автоматический опрос этой вкладки приостановлен. Остальные трекеры работают.</p>
 </main><script src="/assets/browser.js"></script></body></html>

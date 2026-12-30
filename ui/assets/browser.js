@@ -1,6 +1,7 @@
 const id=location.pathname.split("/").pop(), path="/api/v1/browser/sessions/"+encodeURIComponent(id);
 const $=id=>document.getElementById(id), screen=$("screen"), statusEl=$("status");
 let sessions=[], current=null, framePending=false, previousURL="", input=Promise.resolve(), lastMove=0;
+let addressDirty=false, navigationPending=false;
 async function api(url,body){
  const opt=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)};
  const r=await fetch(url,{...opt,cache:"no-store"});
@@ -14,30 +15,49 @@ function tabs(profile,selected){
  const rows=sessions.filter(t=>t.profile===profile);
  opts($("tracker"),rows.map(t=>[t.id,t.tracker]),selected||rows[0]?.id);
 }
-function report(e){statusEl.textContent=e.message||String(e);}
+function report(e){const el=$("message");el.textContent=e.message||String(e);el.hidden=false;}
+function clearMessage(){const el=$("message");el.textContent="";el.hidden=true;}
+function updateNavigation(){
+ const manual=current?.status==="needs_interaction";
+ $("navigate").disabled=!manual||navigationPending;
+ $("done").disabled=!manual||navigationPending;
+ $("address").disabled=!manual||navigationPending;
+}
 async function refresh(){
  try{
   const result=await api("/api/v1/browser/sessions");sessions=result.items||[];
   current=sessions.find(t=>t.id===id);if(!current)throw Error("Вкладка закрыта. Откройте браузер из настроек трекера снова.");
   const profiles=new Map(sessions.map(t=>[t.profile,t.profile_label]));opts($("profile"),[...profiles],current.profile);tabs(current.profile,id);
   const manual=current.status==="needs_interaction";
-  $("pause").disabled=manual||current.status==="busy";$("done").disabled=!manual;$("navigate").disabled=!manual;
+  $("pause").disabled=manual||current.status==="busy";updateNavigation();
   statusEl.textContent=current.tracker+" · "+current.status+(current.title?" · "+current.title:"");
-  if(document.activeElement!==$("address")&&current.url)$("address").value=current.url;
- }catch(e){report(e)}
+  if(!addressDirty&&!navigationPending&&document.activeElement!==$("address")&&current.url)$("address").value=current.url;
+ }catch(e){statusEl.textContent=e.message||String(e)}
 }
 function switchTab(){const next=$("tracker").value;if(next&&next!==id)location.assign("/browser/session/"+encodeURIComponent(next));}
 $("profile").onchange=()=>{tabs($("profile").value);switchTab()};
 $("tracker").onchange=switchTab;
-$("pause").onclick=async()=>{try{await api(path+"/pause",{});await refresh()}catch(e){report(e)}};
-$("done").onclick=async()=>{try{await api(path+"/done",{});await refresh();report("Ручной режим завершён; опрос продолжится при следующем запуске.")}catch(e){report(e)}};
-$("navigate").onclick=async()=>{try{await api(path+"/navigate",{url:$("address").value});await refresh()}catch(e){report(e)}};
+$("pause").onclick=async()=>{clearMessage();try{await api(path+"/pause",{});await refresh()}catch(e){report(e)}};
+$("done").onclick=async()=>{clearMessage();try{await api(path+"/done",{});await refresh();report("Ручной режим завершён; опрос продолжится при следующем запуске.")}catch(e){report(e)}};
+$("address").oninput=()=>{addressDirty=true;clearMessage()};
+$("navigation").onsubmit=async e=>{
+ e.preventDefault();
+ if(navigationPending||current?.status!=="needs_interaction")return;
+ const url=$("address").value.trim();
+ addressDirty=true;navigationPending=true;clearMessage();updateNavigation();
+ try{
+  await api(path+"/navigate",{url});
+  addressDirty=false;
+  await refresh();
+ }catch(e){report(e)}
+ finally{navigationPending=false;updateNavigation()}
+};
 async function frame(){
- if(framePending||current?.status!=="needs_interaction")return;framePending=true;
+ if(framePending||navigationPending||current?.status!=="needs_interaction")return;framePending=true;
  try{
   const r=await fetch(path+"/frame",{cache:"no-store"});if(!r.ok){const j=await r.json().catch(()=>({}));throw Error(j.message||r.statusText)}
   const next=URL.createObjectURL(await r.blob());screen.src=next;if(previousURL)URL.revokeObjectURL(previousURL);previousURL=next;
- }catch(e){report(e)}finally{framePending=false}
+ }catch(e){if(!navigationPending)statusEl.textContent=e.message||String(e)}finally{framePending=false}
 }
 function send(event){if(current?.status!=="needs_interaction")return;input=input.then(()=>api(path+"/input",event)).catch(report)}
 function coords(e){const rect=screen.getBoundingClientRect();return {x:(e.clientX-rect.left)*screen.naturalWidth/rect.width,y:(e.clientY-rect.top)*screen.naturalHeight/rect.height}}
