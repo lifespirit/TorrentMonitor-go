@@ -12,7 +12,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"torrentmonitor-go/internal/trackerio"
 )
 
 type siteAccess interface {
@@ -22,7 +25,7 @@ type siteAccess interface {
 	SessionCookie() string
 }
 
-func (r *Runner) newSiteAccess(tmpl Template, client *http.Client, cred Credential, browser BrowserPageFetcher) (siteAccess, error) {
+func (r *Runner) newSiteAccess(tmpl Template, client *http.Client, cred Credential, browser BrowserPageFetcher, settings Settings) (siteAccess, error) {
 	switch normalizeAccessMode(cred.AccessMode) {
 	case "flaresolverr":
 		if browser == nil {
@@ -32,7 +35,13 @@ func (r *Runner) newSiteAccess(tmpl Template, client *http.Client, cred Credenti
 	case "native":
 		fallthrough
 	default:
-		return &nativeSiteAccess{runner: r, tmpl: tmpl, client: client, cred: cred}, nil
+		session, err := r.nativeSessionFor(tmpl, cred, settings)
+		if err != nil {
+			return nil, err
+		}
+		withSession := *client
+		withSession.Jar = session.jar
+		return &nativeSiteAccess{runner: r, tmpl: tmpl, client: &withSession, cred: cred, session: session}, nil
 	}
 }
 
@@ -45,45 +54,159 @@ func normalizeAccessMode(mode string) string {
 	}
 }
 
-type nativeSiteAccess struct {
-	runner *Runner
-	tmpl   Template
-	client *http.Client
-	cred   Credential
+var errUnexpectedPage = errors.New("success markers were not found")
+
+// Keep a separate cookie jar for each tracker and invalidate it when its
+// credentials or proxy settings change. Never reapply a stale DB cookie to
+// a working in-memory session on every torrent.
+type nativeSession struct {
+	mu                      sync.Mutex
+	cred                    Credential
+	proxyEnabled            bool
+	proxyType, proxyAddress string
+	baseURL                 string
+	jar                     http.CookieJar
+	validUntil              time.Time
 }
 
-func (a *nativeSiteAccess) Prepare(ctx context.Context, vars map[string]string, settings Settings) error {
-	if err := applyCredentialCookies(a.client, a.tmpl, a.cred.Cookie); err != nil {
-		return err
+func (r *Runner) nativeSessionFor(tmpl Template, cred Credential, settings Settings) (*nativeSession, error) {
+	r.nativeMu.Lock()
+	defer r.nativeMu.Unlock()
+	if r.nativeSessions == nil {
+		r.nativeSessions = make(map[string]*nativeSession)
 	}
-
-	needLogin := a.tmpl.Auth.Login != nil && strings.TrimSpace(a.cred.Login) != ""
-	if a.tmpl.Auth.Check != nil && strings.TrimSpace(a.cred.Cookie) != "" {
-		if _, err := a.runner.do(ctx, a.client, *a.tmpl.Auth.Check, vars, settings); err == nil {
-			needLogin = false
-		}
+	s := r.nativeSessions[tmpl.Site]
+	if s != nil && s.cred == cred && s.proxyEnabled == settings.ProxyEnabled && s.proxyType == settings.ProxyType && s.proxyAddress == settings.ProxyAddress && s.baseURL == tmpl.HTTP.BaseURL {
+		return s, nil
 	}
-	if needLogin {
-		if _, err := a.runner.do(ctx, a.client, *a.tmpl.Auth.Login, vars, settings); err != nil {
-			return fmt.Errorf("auth login: %w", err)
-		}
-	}
-	return nil
-}
-
-func (a *nativeSiteAccess) FetchPage(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
-	data, err := a.runner.do(ctx, a.client, spec, vars, settings)
+	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateTemplatePage(a.tmpl, data); err != nil {
+	if err := applyCredentialCookies(&http.Client{Jar: jar}, tmpl, cred.Cookie); err != nil {
 		return nil, err
 	}
-	return data, nil
+	s = &nativeSession{cred: cred, proxyEnabled: settings.ProxyEnabled, proxyType: settings.ProxyType, proxyAddress: settings.ProxyAddress, baseURL: tmpl.HTTP.BaseURL, jar: jar}
+	r.nativeSessions[tmpl.Site] = s
+	return s, nil
+}
+
+type nativeSiteAccess struct {
+	runner  *Runner
+	tmpl    Template
+	client  *http.Client
+	cred    Credential
+	session *nativeSession
+}
+
+func (a *nativeSiteAccess) Prepare(ctx context.Context, vars map[string]string, settings Settings) error {
+	_, err := a.prepare(ctx, vars, settings, false)
+	return err
+}
+
+func (a *nativeSiteAccess) prepare(ctx context.Context, vars map[string]string, settings Settings, force bool) (bool, error) {
+	a.session.mu.Lock()
+	defer a.session.mu.Unlock()
+	if !force && time.Now().Before(a.session.validUntil) && a.SessionCookie() != "" {
+		return false, nil
+	}
+	a.session.validUntil = time.Time{}
+	if a.tmpl.Auth.Check != nil && (force || a.SessionCookie() != "") {
+		if _, err := a.runner.do(ctx, a.client, *a.tmpl.Auth.Check, vars, settings); err == nil {
+			a.session.validUntil = time.Now().Add(5 * time.Minute)
+			return false, nil
+		} else if !authRejected(err) {
+			return false, err
+		}
+	}
+	if a.tmpl.Auth.Login == nil || strings.TrimSpace(a.cred.Login) == "" {
+		if force {
+			return false, errors.New("no authorized native session or login credentials")
+		}
+		return false, nil
+	}
+	if force && strings.TrimSpace(a.cred.Password) == "" {
+		return false, errors.New("login and password are required for native mode")
+	}
+	if _, err := a.runner.do(ctx, a.client, *a.tmpl.Auth.Login, vars, settings); err != nil {
+		return false, fmt.Errorf("auth login: %w", err)
+	}
+	// A manual check must confirm the new session explicitly.
+	if force && a.tmpl.Auth.Check != nil {
+		if _, err := a.runner.do(ctx, a.client, *a.tmpl.Auth.Check, vars, settings); err != nil {
+			return false, fmt.Errorf("native login check: %w", err)
+		}
+	}
+	a.session.validUntil = time.Now().Add(5 * time.Minute)
+	return true, nil
+}
+
+func authRejected(err error) bool {
+	var status *trackerio.StatusError
+	return errors.Is(err, errUnexpectedPage) || (errors.As(err, &status) && status.Status == http.StatusUnauthorized)
+}
+
+func (a *nativeSiteAccess) invalidate() {
+	a.session.mu.Lock()
+	a.session.validUntil = time.Time{}
+	a.session.mu.Unlock()
+}
+
+func (a *nativeSiteAccess) FetchPage(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
+	originalSuccess := spec.Success
+	spec.Success = MatchRules{}
+	loggedOut := renderMatchRules(a.tmpl.Auth.LoggedOut, vars)
+	fetch := func() ([]byte, bool, bool, error) {
+		data, err := a.runner.do(ctx, a.client, spec, vars, settings)
+		if err != nil {
+			return nil, false, authRejected(err), err
+		}
+		if matchRulesDefined(loggedOut) && matchSuccess(string(data), loggedOut) {
+			return nil, true, true, errors.New("tracker returned a logged-out page")
+		}
+		if !matchSuccess(string(data), renderMatchRules(originalSuccess, vars)) {
+			return nil, true, false, fmt.Errorf("%w in %s", errUnexpectedPage, render(spec.URL, vars))
+		}
+		if err := validateTemplatePage(a.tmpl, data); err != nil {
+			return nil, true, false, err
+		}
+		return data, true, false, nil
+	}
+	data, receivedPage, rejected, err := fetch()
+	if err == nil {
+		return data, nil
+	}
+	a.invalidate()
+	// An expired session must not lose the current topic just because its
+	// previous authorization was cached. Check authentication once on an
+	// unexpected page, and retry the topic only after a confirmed re-login
+	// (or an explicit logged-out response). Do not retry network/rate errors.
+	if a.tmpl.Auth.Login == nil || strings.TrimSpace(a.cred.Login) == "" {
+		return nil, err
+	}
+	if ctx.Err() != nil || (!rejected && (!receivedPage || a.tmpl.Auth.Check == nil)) {
+		return nil, err
+	}
+	loggedIn, authErr := a.prepare(ctx, vars, settings, true)
+	if authErr != nil {
+		return nil, authErr
+	}
+	if !loggedIn && !rejected {
+		return nil, err
+	}
+	data, _, _, err = fetch()
+	if err != nil {
+		a.invalidate()
+	}
+	return data, err
 }
 
 func (a *nativeSiteAccess) DownloadTorrent(ctx context.Context, spec HTTPRequest, vars map[string]string, settings Settings) ([]byte, error) {
-	return a.runner.do(ctx, a.client, spec, vars, settings)
+	data, err := a.runner.do(ctx, a.client, spec, vars, settings)
+	if err != nil {
+		a.invalidate()
+	}
+	return data, err
 }
 
 func (a *nativeSiteAccess) SessionCookie() string {

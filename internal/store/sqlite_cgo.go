@@ -138,6 +138,7 @@ func (s *SQLiteStore) migrate() error {
 			cookie TEXT NOT NULL DEFAULT '',
 			access_mode TEXT NOT NULL DEFAULT 'native',
 			use_proxy INTEGER NOT NULL DEFAULT 0,
+			request_delay_seconds INTEGER NOT NULL DEFAULT 1,
 			type TEXT NOT NULL DEFAULT 'forum',
 			necessarily INTEGER NOT NULL DEFAULT 1
 		)`,
@@ -158,6 +159,9 @@ func (s *SQLiteStore) migrate() error {
 		return err
 	}
 	if err := s.execLocked(`ALTER TABLE credentials ADD COLUMN use_proxy INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	if err := s.execLocked(`ALTER TABLE credentials ADD COLUMN request_delay_seconds INTEGER NOT NULL DEFAULT 1`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
 	}
 	for _, st := range []string{
@@ -530,7 +534,7 @@ func (s *SQLiteStore) MarkNewsRead(ctx context.Context, id int64) error {
 func (s *SQLiteStore) ListCredentials(ctx context.Context) ([]core.Credential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stmt, err := s.prepareLocked(`SELECT id, tracker, login, password, passkey, cookie, access_mode, use_proxy, type, necessarily FROM credentials ORDER BY tracker`)
+	stmt, err := s.prepareLocked(`SELECT id, tracker, login, password, passkey, cookie, access_mode, use_proxy, type, necessarily, request_delay_seconds FROM credentials ORDER BY tracker`)
 	if err != nil {
 		return nil, err
 	}
@@ -637,16 +641,19 @@ func (s *SQLiteStore) UpdateCredential(ctx context.Context, id int64, patch core
 	if patch.UseProxy != nil {
 		cred.UseProxy = *patch.UseProxy
 	}
+	if patch.RequestDelaySeconds != nil {
+		cred.RequestDelaySeconds = core.NormalizeTrackerDelay(*patch.RequestDelaySeconds)
+	}
 	if patch.Cookie != nil {
 		cred.Cookie = strings.TrimSpace(*patch.Cookie)
 	}
 
-	stmt, err := s.prepareLocked(`UPDATE credentials SET login = ?, password = ?, passkey = ?, cookie = ?, access_mode = ?, use_proxy = ? WHERE id = ?`)
+	stmt, err := s.prepareLocked(`UPDATE credentials SET login = ?, password = ?, passkey = ?, cookie = ?, access_mode = ?, use_proxy = ?, request_delay_seconds = ? WHERE id = ?`)
 	if err != nil {
 		return core.Credential{}, err
 	}
 	defer C.sqlite3_finalize(stmt)
-	if err := bindAll(stmt, cred.Login, cred.Password, cred.Passkey, cred.Cookie, string(cred.AccessMode), boolInt(cred.UseProxy), id); err != nil {
+	if err := bindAll(stmt, cred.Login, cred.Password, cred.Passkey, cred.Cookie, string(cred.AccessMode), boolInt(cred.UseProxy), core.NormalizeTrackerDelay(cred.RequestDelaySeconds), id); err != nil {
 		return core.Credential{}, err
 	}
 	if err := stepDone(s.db, stmt, "update credential"); err != nil {
@@ -974,7 +981,7 @@ func (s *SQLiteStore) getTorrentLocked(id int64) (core.TorrentItem, error) {
 }
 
 func (s *SQLiteStore) getCredentialLocked(id int64) (core.Credential, error) {
-	stmt, err := s.prepareLocked(`SELECT id, tracker, login, password, passkey, cookie, access_mode, use_proxy, type, necessarily FROM credentials WHERE id = ?`)
+	stmt, err := s.prepareLocked(`SELECT id, tracker, login, password, passkey, cookie, access_mode, use_proxy, type, necessarily, request_delay_seconds FROM credentials WHERE id = ?`)
 	if err != nil {
 		return core.Credential{}, err
 	}
@@ -993,12 +1000,12 @@ func (s *SQLiteStore) getCredentialLocked(id int64) (core.Credential, error) {
 }
 
 func (s *SQLiteStore) insertCredentialLocked(c core.Credential) error {
-	stmt, err := s.prepareLocked(`INSERT INTO credentials (tracker, login, password, passkey, cookie, access_mode, use_proxy, type, necessarily) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := s.prepareLocked(`INSERT INTO credentials (tracker, login, password, passkey, cookie, access_mode, use_proxy, type, necessarily, request_delay_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer C.sqlite3_finalize(stmt)
-	if err := bindAll(stmt, c.Tracker, c.Login, c.Password, c.Passkey, c.Cookie, string(c.AccessMode), boolInt(c.UseProxy), string(c.Type), boolInt(c.Necessarily)); err != nil {
+	if err := bindAll(stmt, c.Tracker, c.Login, c.Password, c.Passkey, c.Cookie, string(c.AccessMode), boolInt(c.UseProxy), string(c.Type), boolInt(c.Necessarily), core.NormalizeTrackerDelay(c.RequestDelaySeconds)); err != nil {
 		return err
 	}
 	return stepDone(s.db, stmt, "insert credential")
@@ -1117,16 +1124,17 @@ func scanTorrent(stmt *C.sqlite3_stmt) core.TorrentItem {
 
 func scanCredential(stmt *C.sqlite3_stmt) core.Credential {
 	return core.Credential{
-		ID:          int64(C.sqlite3_column_int64(stmt, 0)),
-		Tracker:     colText(stmt, 1),
-		Login:       colText(stmt, 2),
-		Password:    colText(stmt, 3),
-		Passkey:     colText(stmt, 4),
-		Cookie:      colText(stmt, 5),
-		AccessMode:  core.NormalizeAccessMode(colText(stmt, 6)),
-		UseProxy:    colBool(stmt, 7),
-		Type:        core.TrackerType(colText(stmt, 8)),
-		Necessarily: colBool(stmt, 9),
+		ID:                  int64(C.sqlite3_column_int64(stmt, 0)),
+		Tracker:             colText(stmt, 1),
+		Login:               colText(stmt, 2),
+		Password:            colText(stmt, 3),
+		Passkey:             colText(stmt, 4),
+		Cookie:              colText(stmt, 5),
+		AccessMode:          core.NormalizeAccessMode(colText(stmt, 6)),
+		UseProxy:            colBool(stmt, 7),
+		Type:                core.TrackerType(colText(stmt, 8)),
+		Necessarily:         colBool(stmt, 9),
+		RequestDelaySeconds: core.NormalizeTrackerDelay(int(C.sqlite3_column_int(stmt, 10))),
 	}
 }
 

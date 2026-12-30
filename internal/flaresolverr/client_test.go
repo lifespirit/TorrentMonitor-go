@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"torrentmonitor-go/internal/trackerio"
 )
 
 func TestClientReusesSessionAndDownloadsWithSolvedIdentity(t *testing.T) {
@@ -288,5 +290,75 @@ func TestClientRetriesChallengeTimeoutInSameSession(t *testing.T) {
 		if session != created {
 			t.Fatalf("session changed during recovery: %v", sessions)
 		}
+	}
+}
+
+func TestSharedTrackerGateAcrossBrowserAndNativeDownload(t *testing.T) {
+	var limiter trackerio.Limiter
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = trackerio.WithScope(ctx, &limiter, "tracker.test", 30*time.Millisecond)
+	browserStarted := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	nativeStarted := make(chan time.Time, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/download" {
+			nativeStarted <- time.Now()
+			_, _ = w.Write([]byte("torrent"))
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["cmd"] == "request.get" {
+			close(browserStarted)
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "solution": map[string]any{
+				"status": 429, "headers": map[string]string{"retry-after": "1"}, "response": "limited",
+			}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+	}))
+	defer srv.Close()
+	defer release()
+	client := New(Config{URL: srv.URL, Timeout: 2 * time.Second}, nil)
+	defer client.Close()
+	browserDone := make(chan error, 1)
+	go func() { _, err := client.FetchPage(ctx, "tracker.test", srv.URL+"/topic"); browserDone <- err }()
+	select {
+	case <-browserStarted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	nativeDone := make(chan error, 1)
+	go func() {
+		_, err := client.Download(ctx, "tracker.test", "GET", srv.URL+"/download", nil, "", 2*time.Second, "", "")
+		nativeDone <- err
+	}()
+	select {
+	case <-nativeStarted:
+		t.Fatal("native download overlapped browser request")
+	case <-time.After(50 * time.Millisecond):
+	}
+	finished := time.Now()
+	release()
+	if err := <-browserDone; err == nil {
+		t.Fatal("expected 429")
+	}
+	select {
+	case at := <-nativeStarted:
+		if at.Sub(finished) < time.Second {
+			t.Fatalf("browser Retry-After ignored by native download: %v", at.Sub(finished))
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := <-nativeDone; err != nil {
+		t.Fatal(err)
 	}
 }

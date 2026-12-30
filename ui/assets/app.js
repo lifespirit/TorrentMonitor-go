@@ -351,6 +351,10 @@ function renderCredential(c) {
           <span>Passkey</span>
           <input type="text" value="${escapeAttr(c.passkey || "")}" placeholder="passkey" data-field="passkey">
         </label>
+        <label>
+          <span>Пауза между запросами, сек.</span>
+          <input type="number" min="1" max="3600" step="1" value="${escapeAttr(String(c.request_delay_seconds || 1))}" data-field="request_delay_seconds">
+        </label>
         <label class="check-row form-field--wide">
           <input type="checkbox" data-field="use_proxy" ${c.use_proxy ? "checked" : ""}>
           <span>Использовать proxy из настроек для этого трекера</span>
@@ -376,7 +380,13 @@ async function saveCredential(id) {
   const passkey = card.querySelector('[data-field="passkey"]').value
   const access_mode = card.querySelector('[data-field="access_mode"]').value
   const use_proxy = card.querySelector('[data-field="use_proxy"]').checked
-  const body = {login, passkey, access_mode, use_proxy}
+  const delayInput = card.querySelector('[data-field="request_delay_seconds"]')
+  const request_delay_seconds = Number(delayInput.value)
+  if (!Number.isInteger(request_delay_seconds) || request_delay_seconds < 1 || request_delay_seconds > 3600) {
+    showToast("Пауза между запросами должна быть от 1 до 3600 секунд", "error")
+    return
+  }
+  const body = {login, passkey, access_mode, use_proxy, request_delay_seconds}
   if (password !== "") body.password = password
   await api(`/api/v1/credentials/${id}`, {method: "PATCH", body: JSON.stringify(body)})
   card.querySelector('[data-field="password"]').value = ""

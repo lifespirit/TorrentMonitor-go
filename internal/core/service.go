@@ -19,6 +19,8 @@ import (
 	"torrentmonitor-go/internal/notify"
 	"torrentmonitor-go/internal/sitetpl"
 	"torrentmonitor-go/internal/torrentclient"
+	"torrentmonitor-go/internal/trackerio"
+	"torrentmonitor-go/internal/trackerqueue"
 )
 
 var (
@@ -49,11 +51,13 @@ type Repository interface {
 }
 
 type Service struct {
-	repo   Repository
-	logger *slog.Logger
-	runner *sitetpl.Runner
-	solver *flaresolverr.Client
-	addMu  sync.Mutex
+	repo     Repository
+	logger   *slog.Logger
+	runner   *sitetpl.Runner
+	solver   *flaresolverr.Client
+	addMu    sync.Mutex
+	clientMu sync.Mutex
+	checks   trackerqueue.Queue
 }
 
 func NewService(repo Repository, logger *slog.Logger) *Service {
@@ -125,7 +129,7 @@ func (s *Service) AddTorrent(ctx context.Context, req AddTorrentRequest) (Torren
 		if err != nil {
 			return TorrentItem{}, err
 		}
-		item.Tracker = normalizeTracker(tracker)
+		item.Tracker = s.trackerKey(tracker)
 		item.Type = TrackerTypeForum
 		item.TorrentID = tid
 		item.URL = BuildTrackerURL(item.Tracker, tid)
@@ -149,7 +153,7 @@ func (s *Service) AddTorrent(ctx context.Context, req AddTorrentRequest) (Torren
 			return TorrentItem{}, err
 		}
 		for _, existing := range items {
-			if existing.Type == TrackerTypeForum && strings.EqualFold(existing.Tracker, item.Tracker) && existing.TorrentID == item.TorrentID {
+			if existing.Type == TrackerTypeForum && s.trackerKey(existing.Tracker) == item.Tracker && existing.TorrentID == item.TorrentID {
 				return existing, ErrTorrentExists
 			}
 		}
@@ -233,6 +237,7 @@ func (s *Service) listTemplateCredentials(ctx context.Context) ([]Credential, er
 			c.AccessMode = NormalizeAccessMode(string(c.AccessMode))
 		}
 		c.Necessarily = allowed[tracker].Necessarily
+		c.RequestDelaySeconds = NormalizeTrackerDelay(c.RequestDelaySeconds)
 		byTracker[tracker] = c
 	}
 	out := make([]Credential, 0, len(order))
@@ -261,20 +266,48 @@ func (s *Service) templateCredentialDefaults() []Credential {
 		}
 		mode := NormalizeAccessMode(info.DefaultAccessMode)
 		out = append(out, Credential{
-			Tracker:     tracker,
-			Type:        typeValue,
-			AccessMode:  mode,
-			Necessarily: true,
+			Tracker:             tracker,
+			Type:                typeValue,
+			AccessMode:          mode,
+			Necessarily:         true,
+			RequestDelaySeconds: 1,
 		})
 	}
 	return out
 }
 
 func (s *Service) UpdateCredential(ctx context.Context, id int64, patch UpdateCredentialRequest) (Credential, error) {
+	if patch.RequestDelaySeconds != nil && (*patch.RequestDelaySeconds < 1 || *patch.RequestDelaySeconds > 3600) {
+		return Credential{}, errors.New("request delay must be between 1 and 3600 seconds")
+	}
 	return s.repo.UpdateCredential(ctx, id, patch)
 }
 
 func (s *Service) CheckCredentialLogin(ctx context.Context, id int64, req CredentialLoginCheckRequest) (CredentialLoginCheckResult, error) {
+	credentials, err := s.ListCredentials(ctx)
+	if err != nil {
+		return CredentialLoginCheckResult{}, err
+	}
+	for _, cred := range credentials {
+		if cred.ID != id {
+			continue
+		}
+		future, err := s.checks.Submit(ctx, s.trackerKey(cred.Tracker), "", func(workCtx context.Context) (any, error) {
+			return s.checkCredentialLogin(workCtx, id, req)
+		})
+		if err != nil {
+			return CredentialLoginCheckResult{}, err
+		}
+		value, err := future.Wait(ctx)
+		if err != nil {
+			return CredentialLoginCheckResult{}, err
+		}
+		return value.(CredentialLoginCheckResult), nil
+	}
+	return CredentialLoginCheckResult{}, ErrNotFound
+}
+
+func (s *Service) checkCredentialLogin(ctx context.Context, id int64, req CredentialLoginCheckRequest) (CredentialLoginCheckResult, error) {
 	credentials, err := s.ListCredentials(ctx)
 	if err != nil {
 		return CredentialLoginCheckResult{}, err
@@ -311,6 +344,7 @@ func (s *Service) CheckCredentialLogin(ctx context.Context, id int64, req Creden
 			ProxyEnabled: settings.Proxy,
 			ProxyType:    settings.ProxyType,
 			ProxyAddress: settings.ProxyAddress,
+			RequestDelay: trackerRequestDelay(cred),
 		},
 		OpenBrowser: false,
 		Browser:     s.solver,
@@ -370,6 +404,8 @@ func (s *Service) UpdateSettings(ctx context.Context, patch UpdateSettingsReques
 }
 
 func (s *Service) AddTorrentToClient(ctx context.Context, id int64, req TorrentAddToClientRequest) (TorrentAddToClientResult, error) {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
 	item, err := s.repo.GetTorrent(ctx, id)
 	if err != nil {
 		return TorrentAddToClientResult{}, err
@@ -519,6 +555,8 @@ func templateUpdateResultFromSiteTPL(res sitetpl.UpdateTemplatesResult) Template
 }
 
 func (s *Service) CheckTorrentClient(ctx context.Context, req TorrentClientCheckRequest) (TorrentClientCheckResult, error) {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
 	settings, err := s.repo.GetSettings(ctx)
 	if err != nil {
 		return TorrentClientCheckResult{}, err
@@ -584,50 +622,98 @@ func (s *Service) CheckTorrentClient(ctx context.Context, req TorrentClientCheck
 	}, nil
 }
 
+// trackerKey resolves all aliases declared in a template to the same queue.
+func (s *Service) trackerKey(tracker string) string {
+	tracker = normalizeTracker(tracker)
+	if tmpl, ok := s.runner.Registry().Get(tracker); ok {
+		return tmpl.Site
+	}
+	return tracker
+}
+
 func (s *Service) RunMonitorOnce(ctx context.Context) error {
 	items, err := s.repo.ListTorrents(ctx, "name", "asc", "")
 	if err != nil {
 		return err
 	}
-	blockedTrackers := map[string]bool{}
-	s.logger.Info("monitor cycle started", "items", len(items))
+	groups := make(map[string][]TorrentItem)
 	for _, item := range items {
 		if item.Paused || item.Type != TrackerTypeForum {
 			continue
 		}
-		tracker := normalizeTracker(item.Tracker)
-		if blockedTrackers[tracker] {
-			continue
-		}
-		result, err := s.CheckTorrent(ctx, item.ID)
-		if err != nil {
-			s.logger.Warn("torrent check failed", "id", item.ID, "tracker", item.Tracker, "error", err)
-			if flaresolverr.IsChallengeError(err) {
-				blockedTrackers[tracker] = true
-				s.logger.Warn("skipping remaining tracker items after repeated FlareSolverr challenge failure", "tracker", item.Tracker)
-			}
-			continue
-		}
-		if result.Updated {
-			s.logger.Info("torrent update detected", "id", item.ID, "tracker", item.Tracker, "title", result.Title, "torrent_bytes", result.TorrentSize)
-		}
+		key := s.trackerKey(item.Tracker)
+		groups[key] = append(groups[key], item)
 	}
+	s.logger.Info("monitor cycle started", "items", len(items))
+	var wg sync.WaitGroup
+	for tracker, group := range groups {
+		wg.Add(1)
+		go func(tracker string, group []TorrentItem) {
+			defer wg.Done()
+			for _, item := range group {
+				if ctx.Err() != nil {
+					return
+				}
+				_, err := s.CheckTorrent(ctx, item.ID)
+				if flaresolverr.IsChallengeError(err) {
+					s.logger.Warn("skipping remaining tracker items after repeated FlareSolverr challenge failure", "tracker", tracker)
+					return
+				}
+				var status *trackerio.StatusError
+				if errors.As(err, &status) && (status.Status == http.StatusTooManyRequests || status.Retry > 0) {
+					s.logger.Warn("skipping remaining tracker items after rate limit", "tracker", tracker, "retry_after", status.Retry)
+					return
+				}
+			}
+		}(tracker, group)
+	}
+	wg.Wait()
 	s.logger.Info("monitor cycle finished", "items", len(items))
-	return nil
+	return ctx.Err()
 }
 
 func (s *Service) RunTorrentOnce(ctx context.Context, id int64) error {
-	result, err := s.CheckTorrent(ctx, id)
+	_, err := s.CheckTorrent(ctx, id)
+	return err
+}
+
+// QueueTorrentCheck submits a newly added torrent without blocking the caller.
+// The supplied context belongs to the scheduler, not the originating HTTP request.
+func (s *Service) QueueTorrentCheck(ctx context.Context, id int64) error {
+	_, err := s.submitTorrentCheck(ctx, id)
+	return err
+}
+
+func (s *Service) submitTorrentCheck(ctx context.Context, id int64) (*trackerqueue.Future, error) {
+	item, err := s.repo.GetTorrent(ctx, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if result.Updated {
-		s.logger.Info("torrent update detected", "id", id, "title", result.Title, "torrent_bytes", result.TorrentSize)
-	}
-	return nil
+	return s.checks.Submit(ctx, s.trackerKey(item.Tracker), "torrent:"+strconv.FormatInt(id, 10), func(workCtx context.Context) (any, error) {
+		result, err := s.checkTorrent(workCtx, id)
+		if err != nil {
+			s.logger.Warn("torrent check failed", "id", id, "tracker", item.Tracker, "error", err)
+		} else if result.Updated {
+			s.logger.Info("torrent update detected", "id", id, "tracker", item.Tracker, "title", result.Title, "torrent_bytes", result.TorrentSize)
+		}
+		return result, err
+	})
 }
 
 func (s *Service) CheckTorrent(ctx context.Context, id int64) (TorrentCheckResult, error) {
+	future, err := s.submitTorrentCheck(ctx, id)
+	if err != nil {
+		return TorrentCheckResult{}, err
+	}
+	value, err := future.Wait(ctx)
+	if err != nil {
+		return TorrentCheckResult{}, err
+	}
+	return value.(TorrentCheckResult), nil
+}
+
+// Reload the item inside the queue to avoid acting on stale torrent metadata.
+func (s *Service) checkTorrent(ctx context.Context, id int64) (TorrentCheckResult, error) {
 	item, err := s.repo.GetTorrent(ctx, id)
 	if err != nil {
 		return TorrentCheckResult{}, err
@@ -640,14 +726,15 @@ func (s *Service) CheckTorrent(ctx context.Context, id int64) (TorrentCheckResul
 	if err != nil {
 		return TorrentCheckResult{}, err
 	}
-	cred := findCredential(credentials, item.Tracker)
+	tracker := s.trackerKey(item.Tracker)
+	cred := findCredential(credentials, tracker)
 	var browser sitetpl.BrowserPageFetcher
 	if NormalizeAccessMode(string(cred.AccessMode)) == AccessModeFlareSolverr {
 		browser = s.solver
 	}
 	result, err := s.runner.Check(ctx, sitetpl.CheckRequest{
 		Item: sitetpl.Item{
-			Tracker:     item.Tracker,
+			Tracker:     tracker,
 			Name:        item.Name,
 			URL:         item.URL,
 			TorrentID:   item.TorrentID,
@@ -661,6 +748,7 @@ func (s *Service) CheckTorrent(ctx context.Context, id int64) (TorrentCheckResul
 			ProxyEnabled: settings.Proxy,
 			ProxyType:    settings.ProxyType,
 			ProxyAddress: settings.ProxyAddress,
+			RequestDelay: trackerRequestDelay(cred),
 		},
 		Browser: browser,
 	})
@@ -680,51 +768,65 @@ func (s *Service) CheckTorrent(ctx context.Context, id int64) (TorrentCheckResul
 	clientHash := strings.TrimSpace(item.Hash)
 	clientAddOK := false
 	if len(result.TorrentData) > 0 && torrentClientConfigured(settings) {
-		client, err := torrentclient.NewFromConfig(torrentclient.Config{
-			Kind:           settings.TorrentClient,
-			Address:        settings.TorrentAddress,
-			Login:          settings.TorrentLogin,
-			Password:       settings.TorrentPassword,
-			Timeout:        time.Duration(settings.HTTPTimeoutSeconds) * time.Second,
-			SessionCookie:  settings.TorrentSessionCookie,
-			SessionExpires: settings.TorrentSessionCookieExpires,
-		})
-		if err != nil {
-			s.handleTorrentCheckError(ctx, item, fmt.Errorf("torrent client initialization: %w", err))
-			return TorrentCheckResult{}, err
-		}
-		deleteFiles := settings.DeleteOldFiles
-		oldHash := ""
-		if settings.DeleteDistribution {
-			oldHash = strings.TrimSpace(item.Hash)
-		}
-		savePath := strings.TrimSpace(item.Path)
-		if savePath == "" {
-			savePath = settings.PathToDownload
-		}
-		add, addErr := client.Add(ctx, torrentclient.AddRequest{
-			ID: item.ID, FileData: result.TorrentData, FileName: item.Tracker + "-" + item.TorrentID + ".torrent", SavePath: savePath, OldHash: oldHash, Tracker: item.Tracker, DeleteFiles: deleteFiles,
-		})
-		if sp, ok := client.(torrentclient.SessionProvider); ok {
-			sess := sp.Session()
-			if sess.Cookie != "" {
-				if saveErr := s.repo.SaveTorrentClientSession(ctx, sess.Cookie, sess.Expires); saveErr != nil {
-					s.logger.Warn("failed to persist torrent client session", "error", saveErr)
+		if err := func() error {
+			// Different trackers now run concurrently, but qBittorrent's session
+			// and add/replace sequence must not race with another upload.
+			s.clientMu.Lock()
+			defer s.clientMu.Unlock()
+			// A previous upload may have refreshed the shared client session.
+			if latest, err := s.repo.GetSettings(ctx); err == nil {
+				settings.TorrentSessionCookie = latest.TorrentSessionCookie
+				settings.TorrentSessionCookieExpires = latest.TorrentSessionCookieExpires
+			}
+			client, err := torrentclient.NewFromConfig(torrentclient.Config{
+				Kind:           settings.TorrentClient,
+				Address:        settings.TorrentAddress,
+				Login:          settings.TorrentLogin,
+				Password:       settings.TorrentPassword,
+				Timeout:        time.Duration(settings.HTTPTimeoutSeconds) * time.Second,
+				SessionCookie:  settings.TorrentSessionCookie,
+				SessionExpires: settings.TorrentSessionCookieExpires,
+			})
+			if err != nil {
+				s.handleTorrentCheckError(ctx, item, fmt.Errorf("torrent client initialization: %w", err))
+				return err
+			}
+			deleteFiles := settings.DeleteOldFiles
+			oldHash := ""
+			if settings.DeleteDistribution {
+				oldHash = strings.TrimSpace(item.Hash)
+			}
+			savePath := strings.TrimSpace(item.Path)
+			if savePath == "" {
+				savePath = settings.PathToDownload
+			}
+			add, addErr := client.Add(ctx, torrentclient.AddRequest{
+				ID: item.ID, FileData: result.TorrentData, FileName: item.Tracker + "-" + item.TorrentID + ".torrent", SavePath: savePath, OldHash: oldHash, Tracker: item.Tracker, DeleteFiles: deleteFiles,
+			})
+			if sp, ok := client.(torrentclient.SessionProvider); ok {
+				sess := sp.Session()
+				if sess.Cookie != "" {
+					if saveErr := s.repo.SaveTorrentClientSession(ctx, sess.Cookie, sess.Expires); saveErr != nil {
+						s.logger.Warn("failed to persist torrent client session", "error", saveErr)
+					}
 				}
 			}
-		}
-		if addErr != nil {
-			s.handleTorrentCheckError(ctx, item, fmt.Errorf("torrent client upload: %w", addErr))
-			return TorrentCheckResult{}, addErr
-		}
-		clientAddOK = true
-		if add.Hash != "" {
-			clientHash = add.Hash
-			updated, hashErr := s.repo.SetTorrentClientHash(ctx, item.ID, add.Hash)
-			if hashErr != nil {
-				return TorrentCheckResult{}, hashErr
+			if addErr != nil {
+				s.handleTorrentCheckError(ctx, item, fmt.Errorf("torrent client upload: %w", addErr))
+				return addErr
 			}
-			item = updated
+			clientAddOK = true
+			if add.Hash != "" {
+				clientHash = add.Hash
+				updated, hashErr := s.repo.SetTorrentClientHash(ctx, item.ID, add.Hash)
+				if hashErr != nil {
+					return hashErr
+				}
+				item = updated
+			}
+			return nil
+		}(); err != nil {
+			return TorrentCheckResult{}, err
 		}
 	}
 
@@ -1128,7 +1230,7 @@ func firstQueryValue(u *url.URL) string {
 }
 
 func normalizeTracker(tracker string) string {
-	tracker = strings.TrimSpace(strings.TrimPrefix(strings.ToLower(tracker), "www."))
+	tracker = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tracker)), "www.")
 	switch tracker {
 	case "tr.anidub.com":
 		return "anidub.com"

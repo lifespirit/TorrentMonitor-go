@@ -26,7 +26,7 @@ func (c *orderingCore) RunMonitorOnce(ctx context.Context) error {
 	}
 }
 
-func (c *orderingCore) RunTorrentOnce(ctx context.Context, id int64) error {
+func (c *orderingCore) QueueTorrentCheck(ctx context.Context, id int64) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -37,7 +37,7 @@ func (c *orderingCore) RunTorrentOnce(ctx context.Context, id int64) error {
 
 func (c *orderingCore) RunTemplateUpdate(context.Context) error { return nil }
 
-func TestQueuedTorrentCheckWaitsForRunningMonitor(t *testing.T) {
+func TestQueuedTorrentCheckIsDispatchedDuringRunningMonitor(t *testing.T) {
 	core := &orderingCore{
 		monitorStarted: make(chan struct{}),
 		releaseMonitor: make(chan struct{}),
@@ -56,20 +56,14 @@ func TestQueuedTorrentCheckWaitsForRunningMonitor(t *testing.T) {
 
 	select {
 	case id := <-core.torrentDone:
-		t.Fatalf("torrent %d was checked before monitor finished", id)
-	case <-time.After(50 * time.Millisecond):
+		if id != 42 {
+			t.Fatalf("queued torrent %d, want 42", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduler blocked queue dispatch behind monitor")
 	}
-
 	close(core.releaseMonitor)
 	if err := <-monitorDone; err != nil {
 		t.Fatalf("monitor failed: %v", err)
-	}
-	select {
-	case id := <-core.torrentDone:
-		if id != 42 {
-			t.Fatalf("checked torrent %d, want 42", id)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("queued torrent check did not run after monitor")
 	}
 }

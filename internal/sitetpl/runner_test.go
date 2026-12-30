@@ -2,9 +2,11 @@ package sitetpl
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -462,5 +464,76 @@ func TestDefaultNNMClubTemplateConfiguresTurnstileLogin(t *testing.T) {
 	}
 	if tmpl.Auth.Login.Form["login"] != "1" {
 		t.Fatalf("NNM-Club submit value was not normalized to ASCII")
+	}
+}
+
+func TestNativeCheckReusesAuthenticatedSession(t *testing.T) {
+	var logins atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			logins.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "ok", Path: "/"})
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if _, err := r.Cookie("sid"); err != nil {
+			http.Error(w, "logged out", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	reg := &Registry{}
+	reg.Register(Template{Site: "session.test", HTTP: HTTPConfig{BaseURL: srv.URL},
+		Auth: Auth{Login: &HTTPRequest{URL: srv.URL + "/login", Method: "POST"},
+			Check: &HTTPRequest{URL: srv.URL + "/index", Success: MatchRules{Contains: "ok"}}},
+		Item: ItemFlow{Page: HTTPRequest{URL: srv.URL + "/topic"}},
+	})
+	runner := NewRunner(WithRegistry(reg))
+	req := CheckRequest{Item: Item{Tracker: "session.test"}, Credential: Credential{Login: "user", Password: "pass"}, Settings: Settings{Timeout: time.Second}}
+	for i := 0; i < 3; i++ {
+		if _, err := runner.Check(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if logins.Load() != 1 {
+		t.Fatalf("login calls=%d, want 1", logins.Load())
+	}
+}
+
+func TestNativeCheckRecoversExpiredCachedSession(t *testing.T) {
+	var generation atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			n := generation.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: fmt.Sprint(n), Path: "/"})
+			_, _ = w.Write([]byte("login ok"))
+			return
+		}
+		cookie, err := r.Cookie("sid")
+		if err != nil || cookie.Value != fmt.Sprint(generation.Load()) {
+			_, _ = w.Write([]byte("logged out"))
+			return
+		}
+		_, _ = w.Write([]byte("authorized topic"))
+	}))
+	defer srv.Close()
+	reg := &Registry{}
+	reg.Register(Template{Site: "expiry.test", HTTP: HTTPConfig{BaseURL: srv.URL},
+		Auth: Auth{Login: &HTTPRequest{URL: srv.URL + "/login", Method: "POST"},
+			Check: &HTTPRequest{URL: srv.URL + "/index", Success: MatchRules{Contains: "authorized"}}},
+		Item: ItemFlow{Page: HTTPRequest{URL: srv.URL + "/topic", Success: MatchRules{Contains: "topic"}}},
+	})
+	runner := NewRunner(WithRegistry(reg))
+	req := CheckRequest{Item: Item{Tracker: "expiry.test"}, Credential: Credential{Login: "user", Password: "pass"}, Settings: Settings{Timeout: time.Second}}
+	if _, err := runner.Check(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	generation.Add(1) // invalidate the previously authenticated cookie
+	if _, err := runner.Check(context.Background(), req); err != nil {
+		t.Fatalf("expired session was not recovered in the same check: %v", err)
+	}
+	if generation.Load() != 3 {
+		t.Fatalf("expected one new login, generation=%d", generation.Load())
 	}
 }

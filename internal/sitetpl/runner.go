@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"torrentmonitor-go/internal/trackerio"
 )
 
 type Registry struct {
@@ -207,8 +209,9 @@ func (r *Registry) List() []TemplateInfo {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	byID := map[string]TemplateInfo{}
+	// Entries are normalized at registration. Re-normalizing here mutates
+	// shared maps and auth pointers under a read lock.
 	for _, t := range r.templates {
-		NormalizeTemplate(&t)
 		id := strings.ToLower(strings.TrimSpace(firstNonEmpty(t.Site, t.ID)))
 		if id == "" {
 			continue
@@ -248,10 +251,13 @@ func (r *Runner) ListTemplates() []TemplateInfo {
 }
 
 type Runner struct {
-	mu       sync.RWMutex
-	registry *Registry
-	client   *http.Client
-	now      func() time.Time
+	mu             sync.RWMutex
+	registry       *Registry
+	client         *http.Client
+	now            func() time.Time
+	limits         trackerio.Limiter
+	nativeMu       sync.Mutex
+	nativeSessions map[string]*nativeSession
 }
 
 type RunnerOption func(*Runner)
@@ -335,6 +341,7 @@ type Settings struct {
 	ProxyEnabled bool
 	ProxyType    string
 	ProxyAddress string
+	RequestDelay time.Duration
 }
 
 // BrowserPageFetcher is the minimal compatibility interface used by browser-like
@@ -386,6 +393,7 @@ func (r *Runner) Check(ctx context.Context, req CheckRequest) (CheckResult, erro
 	if !ok {
 		return CheckResult{}, fmt.Errorf("site template for %s is not registered", req.Item.Tracker)
 	}
+	ctx = trackerio.WithScope(ctx, &r.limits, tmpl.Site, req.Settings.RequestDelay)
 	if tmpl.Mode == "" {
 		tmpl.Mode = ModeHTTP
 	}
@@ -398,7 +406,7 @@ func (r *Runner) Check(ctx context.Context, req CheckRequest) (CheckResult, erro
 		return CheckResult{}, err
 	}
 	vars := varsFromRequest(req)
-	access, err := r.newSiteAccess(tmpl, client, req.Credential, req.Browser)
+	access, err := r.newSiteAccess(tmpl, client, req.Credential, req.Browser, req.Settings)
 	if err != nil {
 		return CheckResult{}, err
 	}
@@ -504,6 +512,7 @@ func (r *Runner) CheckLogin(ctx context.Context, req LoginCheckRequest) (LoginCh
 	if !ok {
 		return LoginCheckResult{}, fmt.Errorf("site template for %s is not registered", req.Tracker)
 	}
+	ctx = trackerio.WithScope(ctx, &r.limits, tmpl.Site, req.Settings.RequestDelay)
 	if normalizeAccessMode(req.Credential.AccessMode) == "flaresolverr" {
 		return r.checkLoginFlareSolverr(ctx, tmpl, req)
 	}
@@ -515,30 +524,15 @@ func (r *Runner) checkLoginNative(ctx context.Context, tmpl Template, req LoginC
 	if err != nil {
 		return LoginCheckResult{}, err
 	}
-	vars := varsFromLoginRequest(req)
-	if err := applyCredentialCookies(client, tmpl, req.Credential.Cookie); err != nil {
+	access, err := r.newSiteAccess(tmpl, client, req.Credential, req.Browser, req.Settings)
+	if err != nil {
 		return LoginCheckResult{}, err
 	}
-	if tmpl.Auth.Check != nil {
-		if _, err := r.do(ctx, client, *tmpl.Auth.Check, vars, req.Settings); err == nil {
-			return LoginCheckResult{OK: true, Message: "Сохранённая native-сессия трекера рабочая.", SessionCookie: cookieHeaderForTemplate(client, tmpl)}, nil
-		}
+	native := access.(*nativeSiteAccess)
+	if _, err := native.prepare(ctx, varsFromLoginRequest(req), req.Settings, true); err != nil {
+		return LoginCheckResult{}, err
 	}
-	if tmpl.Auth.Login == nil {
-		return LoginCheckResult{}, errors.New("site template has no native login flow")
-	}
-	if strings.TrimSpace(req.Credential.Login) == "" || strings.TrimSpace(req.Credential.Password) == "" {
-		return LoginCheckResult{}, errors.New("login and password are required for native mode")
-	}
-	if _, err := r.do(ctx, client, *tmpl.Auth.Login, vars, req.Settings); err != nil {
-		return LoginCheckResult{}, fmt.Errorf("native login: %w", err)
-	}
-	if tmpl.Auth.Check != nil {
-		if _, err := r.do(ctx, client, *tmpl.Auth.Check, vars, req.Settings); err != nil {
-			return LoginCheckResult{}, fmt.Errorf("native login check: %w", err)
-		}
-	}
-	return LoginCheckResult{OK: true, Message: "Native-логин успешен, session cookie сохранена.", SessionCookie: cookieHeaderForTemplate(client, tmpl)}, nil
+	return LoginCheckResult{OK: true, Message: "Native-сессия авторизована.", SessionCookie: native.SessionCookie()}, nil
 }
 
 func (r *Runner) checkLoginFlareSolverr(ctx context.Context, tmpl Template, req LoginCheckRequest) (LoginCheckResult, error) {
@@ -619,7 +613,16 @@ func (r *Runner) do(ctx context.Context, client *http.Client, spec HTTPRequest, 
 		httpReq.AddCookie(&http.Cookie{Name: k, Value: render(v, vars)})
 	}
 
-	res, err := client.Do(httpReq)
+	// Clone only the client value, keeping its transport and cookie jar.
+	// Pacing at RoundTrip level covers each redirect and starts the network
+	// timeout only once the tracker slot is available.
+	paced := *client
+	paced.Timeout = 0
+	paced.Transport = trackerio.Transport{
+		Base: client.Transport, Timeout: client.Timeout,
+		Scope: trackerio.ScopeFrom(ctx, &r.limits, rawURL, settings.RequestDelay),
+	}
+	res, err := paced.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -629,11 +632,11 @@ func (r *Runner) do(ctx context.Context, client *http.Client, spec HTTPRequest, 
 		return nil, err
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 400 {
-		return nil, fmt.Errorf("%s returned HTTP %d", rawURL, res.StatusCode)
+		return nil, &trackerio.StatusError{URL: rawURL, Status: res.StatusCode, Retry: trackerio.RetryAfter(res.StatusCode, res.Header.Get("Retry-After"))}
 	}
 	success := renderMatchRules(spec.Success, vars)
 	if !matchSuccess(string(data), success) {
-		return nil, fmt.Errorf("success markers were not found in %s", rawURL)
+		return nil, fmt.Errorf("%w in %s", errUnexpectedPage, rawURL)
 	}
 	return data, nil
 }

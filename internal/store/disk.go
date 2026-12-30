@@ -8,14 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"torrentmonitor-go/internal/core"
 )
 
 type DiskStore struct {
-	path string
-	mem  *MemoryStore
+	path   string
+	mem    *MemoryStore
+	saveMu sync.Mutex
 }
 
 type diskSnapshot struct {
@@ -240,6 +242,8 @@ func (s *DiskStore) load() error {
 }
 
 func (s *DiskStore) save() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	snap := s.snapshot()
 	b, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {

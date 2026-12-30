@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"torrentmonitor-go/internal/trackerio"
 )
 
 const defaultEndpoint = "http://127.0.0.1:8191/v1"
@@ -72,15 +74,14 @@ type Client struct {
 	cfg      Config
 	logger   Logger
 	sessions map[string]*sessionState
+	limits   trackerio.Limiter
 }
 
 type sessionState struct {
-	ID            string
-	ProxyURL      string
-	UserAgent     string
-	Cookies       []Cookie
-	NextRequest   time.Time
-	CooldownUntil time.Time
+	ID        string
+	ProxyURL  string
+	UserAgent string
+	Cookies   []Cookie
 }
 
 type Cookie struct {
@@ -218,17 +219,18 @@ func (c *Client) Request(ctx context.Context, tracker, method, rawURL, postData 
 		attempts = 2
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
-		if err := c.waitBeforeRequest(ctx, tracker, state.ID, cfg); err != nil {
+		release, err := c.requestScope(ctx, tracker, cfg).Acquire(ctx)
+		if err != nil {
 			return nil, err
 		}
 		data, err := c.requestOnce(ctx, tracker, method, rawURL, postData, cookies, timeout, state, cfg)
+		release(requestCooldown(err, cfg, timeout))
 		if err == nil {
 			return data, nil
 		}
 		if !IsChallengeError(err) {
 			return nil, err
 		}
-		c.markChallengeCooldown(tracker, state.ID, cfg.ChallengeCooldown)
 		if method != http.MethodGet || attempt+1 >= attempts {
 			return nil, err
 		}
@@ -256,6 +258,9 @@ func (c *Client) requestOnce(ctx context.Context, tracker, method, rawURL, postD
 	if err != nil {
 		return nil, err
 	}
+	if resp.Solution.Status == http.StatusTooManyRequests || resp.Solution.Status == http.StatusServiceUnavailable {
+		return nil, solutionStatusError(rawURL, resp.Solution)
+	}
 	if !strings.EqualFold(resp.Status, "ok") {
 		if strings.TrimSpace(resp.Message) == "" {
 			resp.Message = "unknown FlareSolverr error"
@@ -266,7 +271,7 @@ func (c *Client) requestOnce(ctx context.Context, tracker, method, rawURL, postD
 		return nil, errors.New(resp.Message)
 	}
 	if resp.Solution.Status >= 400 {
-		return nil, fmt.Errorf("%s returned HTTP %d through FlareSolverr", rawURL, resp.Solution.Status)
+		return nil, solutionStatusError(rawURL, resp.Solution)
 	}
 	c.mu.Lock()
 	if current := c.sessions[sessionKey(tracker)]; current != nil && current.ID == state.ID {
@@ -280,58 +285,49 @@ func (c *Client) requestOnce(ctx context.Context, tracker, method, rawURL, postD
 	return []byte(resp.Solution.Response), nil
 }
 
-func (c *Client) waitBeforeRequest(ctx context.Context, tracker, sessionID string, cfg Config) error {
-	key := sessionKey(tracker)
-	c.mu.Lock()
-	state := c.sessions[key]
-	if state == nil || state.ID != sessionID {
-		c.mu.Unlock()
-		return nil
+func (c *Client) requestScope(ctx context.Context, tracker string, cfg Config) trackerio.Scope {
+	scope := trackerio.ScopeFrom(ctx, &c.limits, sessionKey(tracker), cfg.MinRequestInterval)
+	if scope.Delay < cfg.MinRequestInterval {
+		scope.Delay = cfg.MinRequestInterval
 	}
-	now := time.Now()
-	ready := now
-	if state.NextRequest.After(ready) {
-		ready = state.NextRequest
-	}
-	if state.CooldownUntil.After(ready) {
-		ready = state.CooldownUntil
-	}
-	if cfg.MinRequestInterval > 0 {
-		state.NextRequest = ready.Add(cfg.MinRequestInterval)
-	}
-	c.mu.Unlock()
-
-	delay := time.Until(ready)
-	if delay <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return scope
 }
 
-func (c *Client) markChallengeCooldown(tracker, sessionID string, cooldown time.Duration) {
-	if cooldown <= 0 {
-		return
+func solutionStatusError(rawURL string, sol solution) error {
+	var header string
+	for key, value := range sol.Headers {
+		if strings.EqualFold(key, "Retry-After") {
+			header = value
+			break
+		}
 	}
-	key := sessionKey(tracker)
-	until := time.Now().Add(cooldown)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if state := c.sessions[key]; state != nil && state.ID == sessionID && until.After(state.CooldownUntil) {
-		state.CooldownUntil = until
+	return &trackerio.StatusError{URL: rawURL, Status: sol.Status, Retry: trackerio.RetryAfter(sol.Status, header)}
+}
+
+func requestCooldown(err error, cfg Config, timeout time.Duration) time.Duration {
+	if err == nil {
+		return 0
 	}
+	if IsChallengeError(err) {
+		return cfg.ChallengeCooldown
+	}
+	var status *trackerio.StatusError
+	if errors.As(err, &status) {
+		return status.Retry
+	}
+	// A canceled/timed-out HTTP call can leave a remote browser navigation
+	// running. Do not immediately launch another one in that session.
+	var networkErr net.Error
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkErr) {
+		return timeout
+	}
+	return 0
 }
 
 // SolveTurnstile opens the configured page through request.get in the same
 // stable tracker session. FlareSolverr uses tabs_till_verify to focus and solve
 // the Turnstile widget, then returns the value of cf-turnstile-response.
-func (c *Client) SolveTurnstile(ctx context.Context, tracker, rawURL string, cookies map[string]string, tabsTillVerify int, timeout time.Duration, proxyType, proxyAddress string) (string, error) {
+func (c *Client) SolveTurnstile(ctx context.Context, tracker, rawURL string, cookies map[string]string, tabsTillVerify int, timeout time.Duration, proxyType, proxyAddress string) (tokenResult string, resultErr error) {
 	if err := validateHTTPURL(rawURL); err != nil {
 		return "", err
 	}
@@ -349,9 +345,11 @@ func (c *Client) SolveTurnstile(ctx context.Context, tracker, rawURL string, coo
 	if timeout <= 0 {
 		timeout = cfg.Timeout
 	}
-	if err := c.waitBeforeRequest(ctx, tracker, state.ID, cfg); err != nil {
+	release, err := c.requestScope(ctx, tracker, cfg).Acquire(ctx)
+	if err != nil {
 		return "", err
 	}
+	defer func() { release(requestCooldown(resultErr, cfg, timeout)) }()
 	payload := map[string]any{
 		"cmd":              "request.get",
 		"url":              rawURL,
@@ -362,23 +360,22 @@ func (c *Client) SolveTurnstile(ctx context.Context, tracker, rawURL string, coo
 	addPayloadCookies(payload, cookies)
 	resp, err := c.call(ctx, cfg, payload, timeout)
 	if err != nil {
-		if IsChallengeError(err) {
-			c.markChallengeCooldown(tracker, state.ID, cfg.ChallengeCooldown)
-		}
 		return "", err
+	}
+	if resp.Solution.Status == http.StatusTooManyRequests || resp.Solution.Status == http.StatusServiceUnavailable {
+		return "", solutionStatusError(rawURL, resp.Solution)
 	}
 	if !strings.EqualFold(resp.Status, "ok") {
 		if strings.TrimSpace(resp.Message) == "" {
 			resp.Message = "unknown FlareSolverr error"
 		}
 		if challengeErr := challengeErrorFromMessage(resp.Message); challengeErr != nil {
-			c.markChallengeCooldown(tracker, state.ID, cfg.ChallengeCooldown)
 			return "", challengeErr
 		}
 		return "", errors.New(resp.Message)
 	}
 	if resp.Solution.Status >= 400 {
-		return "", fmt.Errorf("%s returned HTTP %d through FlareSolverr", rawURL, resp.Solution.Status)
+		return "", solutionStatusError(rawURL, resp.Solution)
 	}
 	c.mu.Lock()
 	if current := c.sessions[sessionKey(tracker)]; current != nil && current.ID == state.ID {
@@ -447,14 +444,14 @@ func (c *Client) Download(ctx context.Context, tracker, method, rawURL string, h
 	if timeout <= 0 {
 		timeout = cfg.Timeout
 	}
-	if err := c.waitBeforeRequest(ctx, tracker, state.ID, cfg); err != nil {
-		return nil, err
-	}
 	transport, err := proxyTransport(proxyType, proxyAddress)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Transport: transport, Timeout: timeout}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: trackerio.Transport{
+		Base: transport, Scope: c.requestScope(ctx, tracker, cfg), Timeout: timeout,
+	}}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -478,7 +475,7 @@ func (c *Client) Download(ctx context.Context, tracker, method, rawURL string, h
 		return nil, err
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 400 {
-		return nil, fmt.Errorf("%s returned HTTP %d", rawURL, res.StatusCode)
+		return nil, &trackerio.StatusError{URL: rawURL, Status: res.StatusCode, Retry: trackerio.RetryAfter(res.StatusCode, res.Header.Get("Retry-After"))}
 	}
 	return data, nil
 }
@@ -562,6 +559,9 @@ func (c *Client) call(ctx context.Context, cfg Config, payload map[string]any, t
 		return out, err
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
+			return out, &trackerio.StatusError{URL: cfg.URL, Status: res.StatusCode, Retry: trackerio.RetryAfter(res.StatusCode, res.Header.Get("Retry-After"))}
+		}
 		var apiErr apiResponse
 		if json.Unmarshal(data, &apiErr) == nil {
 			if challengeErr := challengeErrorFromMessage(apiErr.Message); challengeErr != nil {

@@ -10,7 +10,7 @@ import (
 
 type Core interface {
 	RunMonitorOnce(ctx context.Context) error
-	RunTorrentOnce(ctx context.Context, id int64) error
+	QueueTorrentCheck(ctx context.Context, id int64) error
 	RunTemplateUpdate(ctx context.Context) error
 }
 
@@ -20,14 +20,13 @@ type Config struct {
 }
 
 type Scheduler struct {
-	cfg           Config
-	core          Core
-	logger        *slog.Logger
-	jobs          map[string]*Job
-	mu            sync.RWMutex
-	monitorMu     sync.Mutex
-	changed       chan struct{}
-	torrentChecks chan int64
+	cfg     Config
+	core    Core
+	logger  *slog.Logger
+	jobs    map[string]*Job
+	mu      sync.RWMutex
+	ctx     context.Context
+	changed chan struct{}
 }
 
 type Job struct {
@@ -50,11 +49,10 @@ func New(cfg Config, core Core, logger *slog.Logger) *Scheduler {
 		cfg.MonitorInterval = 15 * time.Minute
 	}
 	return &Scheduler{
-		cfg:           cfg,
-		core:          core,
-		logger:        logger,
-		changed:       make(chan struct{}, 1),
-		torrentChecks: make(chan int64, 256),
+		cfg:     cfg,
+		core:    core,
+		logger:  logger,
+		changed: make(chan struct{}, 1),
 		jobs: map[string]*Job{
 			"monitor":   {Name: "monitor"},
 			"templates": {Name: "templates"},
@@ -63,15 +61,17 @@ func New(cfg Config, core Core, logger *slog.Logger) *Scheduler {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	go s.loop(ctx, "monitor", s.runMonitorOnce, s.monitorInterval)
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
+	go s.loop(ctx, "monitor", s.core.RunMonitorOnce, s.monitorInterval)
 	go s.loop(ctx, "templates", s.core.RunTemplateUpdate, s.templateInterval)
-	go s.torrentCheckLoop(ctx)
 }
 
 func (s *Scheduler) RunNow(ctx context.Context, name string) error {
 	switch name {
 	case "monitor":
-		return s.run(ctx, name, s.runMonitorOnce, false)
+		return s.run(ctx, name, s.core.RunMonitorOnce, false)
 	case "templates", "template_update":
 		return s.run(ctx, "templates", s.core.RunTemplateUpdate, false)
 	default:
@@ -83,28 +83,14 @@ func (s *Scheduler) QueueTorrentCheck(id int64) {
 	if id <= 0 {
 		return
 	}
-	s.torrentChecks <- id
-}
-
-func (s *Scheduler) runMonitorOnce(ctx context.Context) error {
-	s.monitorMu.Lock()
-	defer s.monitorMu.Unlock()
-	return s.core.RunMonitorOnce(ctx)
-}
-
-func (s *Scheduler) torrentCheckLoop(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case id := <-s.torrentChecks:
-			s.monitorMu.Lock()
-			err := s.core.RunTorrentOnce(ctx, id)
-			s.monitorMu.Unlock()
-			if err != nil {
-				s.logger.Error("queued torrent check failed", "id", id, "error", err)
-			}
-		}
+	s.mu.RLock()
+	ctx := s.ctx
+	s.mu.RUnlock()
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	if err := s.core.QueueTorrentCheck(ctx, id); err != nil {
+		s.logger.Error("failed to queue torrent check", "id", id, "error", err)
 	}
 }
 

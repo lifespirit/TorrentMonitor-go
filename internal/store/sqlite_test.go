@@ -100,3 +100,75 @@ func TestSQLiteStoreListsCredentialAccessMode(t *testing.T) {
 	}
 	t.Fatalf("updated credential not found")
 }
+
+func TestSQLiteTrackerRequestDelayPersists(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/tm.sqlite3"
+	s, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := s.ListCredentials(ctx)
+	if err != nil || len(creds) == 0 {
+		t.Fatalf("credentials: %v", err)
+	}
+	if creds[0].RequestDelaySeconds != 1 {
+		t.Fatalf("default delay: %d", creds[0].RequestDelaySeconds)
+	}
+	id := creds[0].ID
+	delay := 7
+	if _, err := s.UpdateCredential(ctx, id, core.UpdateCredentialRequest{RequestDelaySeconds: &delay}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	creds, err = reopened.ListCredentials(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cred := range creds {
+		if cred.ID == id {
+			if cred.RequestDelaySeconds != delay {
+				t.Fatalf("delay=%d, want %d", cred.RequestDelaySeconds, delay)
+			}
+			return
+		}
+	}
+	t.Fatal("credential not found")
+}
+
+func TestSQLiteMigratesTrackerRequestDelay(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/tm.sqlite3"
+	s, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the credentials schema of the previous release.
+	if err := s.execLocked("ALTER TABLE credentials DROP COLUMN request_delay_seconds"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	creds, err := reopened.ListCredentials(ctx)
+	if err != nil || len(creds) == 0 {
+		t.Fatalf("credentials after migration: %v", err)
+	}
+	for _, cred := range creds {
+		if cred.RequestDelaySeconds != 1 {
+			t.Fatalf("migrated default delay: %d", cred.RequestDelaySeconds)
+		}
+	}
+}

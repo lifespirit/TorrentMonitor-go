@@ -74,12 +74,13 @@ type UpdateTorrentRequest struct {
 }
 
 type UpdateCredentialRequest struct {
-	Login      *string `json:"login"`
-	Password   *string `json:"password"`
-	Passkey    *string `json:"passkey"`
-	AccessMode *string `json:"access_mode"`
-	UseProxy   *bool   `json:"use_proxy"`
-	Cookie     *string `json:"cookie"` // internal/native session compatibility; hidden from the UI
+	Login               *string `json:"login"`
+	Password            *string `json:"password"`
+	Passkey             *string `json:"passkey"`
+	AccessMode          *string `json:"access_mode"`
+	UseProxy            *bool   `json:"use_proxy"`
+	RequestDelaySeconds *int    `json:"request_delay_seconds"`
+	Cookie              *string `json:"cookie"` // internal/native session compatibility; hidden from the UI
 }
 
 type Warning struct {
@@ -101,16 +102,17 @@ type News struct {
 }
 
 type Credential struct {
-	ID          int64       `json:"id"`
-	Tracker     string      `json:"tracker"`
-	Login       string      `json:"login"`
-	Password    string      `json:"password,omitempty"`
-	Passkey     string      `json:"passkey"`
-	AccessMode  AccessMode  `json:"access_mode"`
-	UseProxy    bool        `json:"use_proxy"`
-	Cookie      string      `json:"-"`
-	Type        TrackerType `json:"type"`
-	Necessarily bool        `json:"necessarily"`
+	ID                  int64       `json:"id"`
+	Tracker             string      `json:"tracker"`
+	Login               string      `json:"login"`
+	Password            string      `json:"password,omitempty"`
+	Passkey             string      `json:"passkey"`
+	AccessMode          AccessMode  `json:"access_mode"`
+	UseProxy            bool        `json:"use_proxy"`
+	RequestDelaySeconds int         `json:"request_delay_seconds"`
+	Cookie              string      `json:"-"`
+	Type                TrackerType `json:"type"`
+	Necessarily         bool        `json:"necessarily"`
 }
 
 type CredentialLoginCheckRequest struct {
@@ -302,6 +304,21 @@ func NormalizeAccessMode(mode string) AccessMode {
 	default:
 		return AccessModeNative
 	}
+}
+
+// NormalizeTrackerDelay preserves compatibility with old JSON/database entries.
+func NormalizeTrackerDelay(seconds int) int {
+	if seconds < 1 {
+		return 1
+	}
+	if seconds > 3600 {
+		return 3600
+	}
+	return seconds
+}
+
+func trackerRequestDelay(cred Credential) time.Duration {
+	return time.Duration(NormalizeTrackerDelay(cred.RequestDelaySeconds)) * time.Second
 }
 
 func FlareSolverrConfigFromSettings(settings Settings) flaresolverr.Config {

@@ -244,6 +244,9 @@ func (s *MemoryStore) ListCredentials(ctx context.Context) ([]core.Credential, e
 	defer s.mu.RUnlock()
 	out := make([]core.Credential, len(s.credentials))
 	copy(out, s.credentials)
+	for i := range out {
+		out[i].RequestDelaySeconds = core.NormalizeTrackerDelay(out[i].RequestDelaySeconds)
+	}
 	return out, nil
 }
 
@@ -313,9 +316,13 @@ func (s *MemoryStore) UpdateCredential(ctx context.Context, id int64, patch core
 		if patch.UseProxy != nil {
 			s.credentials[i].UseProxy = *patch.UseProxy
 		}
+		if patch.RequestDelaySeconds != nil {
+			s.credentials[i].RequestDelaySeconds = core.NormalizeTrackerDelay(*patch.RequestDelaySeconds)
+		}
 		if patch.Cookie != nil {
 			s.credentials[i].Cookie = strings.TrimSpace(*patch.Cookie)
 		}
+		s.credentials[i].RequestDelaySeconds = core.NormalizeTrackerDelay(s.credentials[i].RequestDelaySeconds)
 		return s.credentials[i], nil
 	}
 	return core.Credential{}, core.ErrNotFound
